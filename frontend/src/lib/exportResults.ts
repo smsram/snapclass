@@ -47,8 +47,18 @@ function escapeCsvCell(value: string | number): string {
   return str;
 }
 
+function isSubmittedRow(status: ParticipantStatus): boolean {
+  return status === 'submitted' || status === 'auto_submitted';
+}
+
+function formatStatusLabel(status: ParticipantStatus): string {
+  if (status === 'submitted') return 'Submitted';
+  if (status === 'auto_submitted') return 'Auto-Submitted';
+  return 'In Progress';
+}
+
 function getSummaryMetrics(payload: ExportSessionPayload) {
-  const submitted = payload.rows.filter((r) => r.status === 'submitted');
+  const submitted = payload.rows.filter((r) => isSubmittedRow(r.status));
   const avgScore =
     submitted.length > 0
       ? Number(
@@ -79,6 +89,7 @@ function getSummaryMetrics(payload: ExportSessionPayload) {
 export function exportResultsAsCsv(payload: ExportSessionPayload): void {
   const headers = [
     'Rank',
+    'Status',
     'Student Name',
     'Roll Number / ID',
     'Score',
@@ -90,17 +101,17 @@ export function exportResultsAsCsv(payload: ExportSessionPayload): void {
 
   const lines = [headers.map(escapeCsvCell).join(',')];
   for (const row of payload.rows) {
+    const done = isSubmittedRow(row.status);
     lines.push(
       [
         row.rank ?? '-',
+        formatStatusLabel(row.status),
         row.student_name,
         row.roll_number,
-        row.status === 'submitted' ? row.correct_count : 0,
+        done ? row.correct_count : 0,
         payload.totalQuestions,
-        row.status === 'submitted' ? row.accuracy_percent : 0,
-        row.status === 'submitted'
-          ? formatDurationMs(row.completion_time_ms)
-          : 'In Progress',
+        done ? row.accuracy_percent : 0,
+        done ? formatDurationMs(row.completion_time_ms) : 'In Progress',
         row.submitted_at ? new Date(row.submitted_at).toISOString() : '',
       ]
         .map(escapeCsvCell)
@@ -128,22 +139,25 @@ export function exportResultsAsXlsx(payload: ExportSessionPayload): void {
     ? `${payload.roomName} (${payload.roomCode})`
     : `Room #${payload.roomCode}`;
 
-  const rankingsRows = payload.rows.map((row) => [
-    row.rank ?? '-',
-    row.student_name,
-    row.roll_number,
-    row.status === 'submitted' ? row.correct_count : 0,
-    payload.totalQuestions,
-    row.status === 'submitted' ? `${row.accuracy_percent}%` : '0%',
-    row.status === 'submitted'
-      ? formatDurationMs(row.completion_time_ms)
-      : 'In Progress',
-    row.submitted_at ? new Date(row.submitted_at).toLocaleString() : '—',
-  ]);
+  const rankingsRows = payload.rows.map((row) => {
+    const done = isSubmittedRow(row.status);
+    return [
+      row.rank ?? '-',
+      formatStatusLabel(row.status),
+      row.student_name,
+      row.roll_number,
+      done ? row.correct_count : 0,
+      payload.totalQuestions,
+      done ? `${row.accuracy_percent}%` : '0%',
+      done ? formatDurationMs(row.completion_time_ms) : 'In Progress',
+      row.submitted_at ? new Date(row.submitted_at).toLocaleString() : '—',
+    ];
+  });
 
   const rankingsSheet = XLSX.utils.aoa_to_sheet([
     [
       'Rank',
+      'Status',
       'Student Name',
       'Roll Number / ID',
       'Score',
@@ -156,6 +170,7 @@ export function exportResultsAsXlsx(payload: ExportSessionPayload): void {
   ]);
   rankingsSheet['!cols'] = [
     { wch: 8 },
+    { wch: 16 },
     { wch: 24 },
     { wch: 18 },
     { wch: 10 },
@@ -273,15 +288,19 @@ export function exportResultsAsPdf(payload: ExportSessionPayload): void {
     doc.text(col.value, x, boxY + 33);
   });
 
-  const tableRows = payload.rows.map((row) => [
-    row.rank !== null ? `#${row.rank}` : '—',
-    row.student_name,
-    row.roll_number,
-    row.status === 'submitted'
-      ? `${row.correct_count} / ${payload.totalQuestions} (${row.accuracy_percent}%)`
-      : 'In Progress',
-    row.status === 'submitted' ? formatDurationMs(row.completion_time_ms) : '—',
-  ]);
+  const tableRows = payload.rows.map((row) => {
+    const done = isSubmittedRow(row.status);
+    const suffix = row.status === 'auto_submitted' ? ' (Auto)' : '';
+    return [
+      row.rank !== null ? `#${row.rank}` : '—',
+      `${row.student_name}${suffix}`,
+      row.roll_number,
+      done
+        ? `${row.correct_count} / ${payload.totalQuestions} (${row.accuracy_percent}%)`
+        : 'In Progress',
+      done ? formatDurationMs(row.completion_time_ms) : '—',
+    ];
+  });
 
   autoTable(doc, {
     startY: boxY + 58,

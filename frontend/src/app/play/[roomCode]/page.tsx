@@ -14,6 +14,7 @@ import {
   Send,
   Trophy,
   Users,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import { CountdownBar } from '@/components/CountdownBar';
@@ -23,7 +24,9 @@ import { createSnapSocket } from '@/lib/socket';
 import {
   clearRoomCache,
   getCachedItem,
+  getRoomActiveCacheKey,
   getRoomAnswersKey,
+  getRoomPendingSubmitKey,
   getRoomResultKey,
   getRoomTokenKey,
   removeCachedItem,
@@ -34,11 +37,16 @@ import {
 } from '@/lib/storage';
 import {
   AnswerKeyEntry,
+  ParticipantStatus,
   RoomPublicState,
   StudentPersonalState,
 } from '@/lib/types';
 
 const OPTION_LETTERS = ['A', 'B', 'C', 'D'] as const;
+
+function isDoneStatus(status: ParticipantStatus | undefined): boolean {
+  return status === 'submitted' || status === 'auto_submitted';
+}
 
 export default function StudentPlayPage() {
   const params = useParams();
@@ -46,6 +54,8 @@ export default function StudentPlayPage() {
   const tokenStorageKey = getRoomTokenKey(roomCode);
   const answersStorageKey = getRoomAnswersKey(roomCode);
   const resultStorageKey = getRoomResultKey(roomCode);
+  const activeCacheKey = getRoomActiveCacheKey(roomCode);
+  const pendingSubmitKey = getRoomPendingSubmitKey(roomCode);
 
   const [loading, setLoading] = useState(true);
   const [roomDeleted, setRoomDeleted] = useState(false);
@@ -68,35 +78,66 @@ export default function StudentPlayPage() {
   const [submitError, setSubmitError] = useState('');
   const [confirmSubmitOpen, setConfirmSubmitOpen] = useState(false);
 
+  // Offline & sync state
+  const [isOnline, setIsOnline] = useState(true);
+  const [pendingSubmit, setPendingSubmit] = useState(false);
+
   // Results view toggles
   const [showAllRankings, setShowAllRankings] = useState(false);
   const [showAnswerReview, setShowAnswerReview] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
   const draftAnswersRef = useRef<Record<number, number>>({});
+  const draftDirtyRef = useRef(false);
+  const jitterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     draftAnswersRef.current = draftAnswers;
   }, [draftAnswers]);
 
-  // Sweep expired localStorage keys and restore saved draft answers on mount
+  // Monitor browser online/offline state
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    setIsOnline(navigator.onLine);
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Sweep expired localStorage keys and restore saved draft answers & pendingSubmit on mount
   useEffect(() => {
     if (!roomCode) return;
     sweepExpiredStorage();
     const savedDrafts = getCachedItem<Record<number, number>>(answersStorageKey);
     if (savedDrafts && typeof savedDrafts === 'object') {
       setDraftAnswers(savedDrafts);
+      draftAnswersRef.current = savedDrafts;
     }
-  }, [roomCode, answersStorageKey]);
+    const savedPending = getCachedItem<boolean>(pendingSubmitKey);
+    if (savedPending) {
+      setPendingSubmit(true);
+    }
+  }, [roomCode, answersStorageKey, pendingSubmitKey]);
 
-  const persistCompletedCache = useCallback(
+  useEffect(() => {
+    return () => {
+      if (jitterTimerRef.current) clearTimeout(jitterTimerRef.current);
+    };
+  }, []);
+
+  const persistCaches = useCallback(
     (
       nextRoomState: RoomPublicState,
       nextPersonal: StudentPersonalState,
       nextAnswerKey: AnswerKeyEntry[]
     ) => {
       if (!roomCode) return;
-      if (nextPersonal.status === 'submitted' || nextRoomState.status === 'finished') {
+      if (isDoneStatus(nextPersonal.status) || nextRoomState.status === 'finished') {
         setCachedItem(
           resultStorageKey,
           {
@@ -106,12 +147,22 @@ export default function StudentPlayPage() {
           },
           TTL_COMPLETED_MS
         );
+        removeCachedItem(activeCacheKey);
         if (sessionToken) {
           setCachedItem(tokenStorageKey, sessionToken, TTL_COMPLETED_MS);
         }
+      } else if (nextRoomState.status === 'active') {
+        setCachedItem(
+          activeCacheKey,
+          {
+            roomState: nextRoomState,
+            personalState: nextPersonal,
+          },
+          TTL_IN_PROGRESS_MS
+        );
       }
     },
-    [roomCode, resultStorageKey, tokenStorageKey, sessionToken]
+    [roomCode, resultStorageKey, activeCacheKey, tokenStorageKey, sessionToken]
   );
 
   const bootstrapRoom = useCallback(async () => {
@@ -142,8 +193,11 @@ export default function StudentPlayPage() {
           setRoomState(rejoined.roomState);
           setPersonalState(rejoined.personalState);
           setAnswerKey(rejoined.answerKey || []);
-          if (rejoined.personalState.status === 'submitted') {
+
+          if (isDoneStatus(rejoined.personalState.status)) {
             setDraftAnswers(rejoined.personalState.myAnswers || {});
+            setPendingSubmit(false);
+            removeCachedItem(pendingSubmitKey);
             setCachedItem(tokenStorageKey, savedToken, TTL_COMPLETED_MS);
             setCachedItem(
               resultStorageKey,
@@ -154,12 +208,44 @@ export default function StudentPlayPage() {
               },
               TTL_COMPLETED_MS
             );
+          } else {
+            // Merge any server-synced draft answers with local unsynced answers (local wins)
+            const localDrafts = getCachedItem<Record<number, number>>(answersStorageKey) || {};
+            const merged = {
+              ...(rejoined.personalState.myAnswers || {}),
+              ...localDrafts,
+            };
+            setDraftAnswers(merged);
+            draftAnswersRef.current = merged;
+            if (rejoined.roomState.status === 'active') {
+              setCachedItem(
+                activeCacheKey,
+                {
+                  roomState: rejoined.roomState,
+                  personalState: rejoined.personalState,
+                },
+                TTL_IN_PROGRESS_MS
+              );
+            }
           }
           setLoading(false);
           return;
         } catch (rejoinErr) {
           if (rejoinErr instanceof ApiError && rejoinErr.status === 404) {
             removeCachedItem(tokenStorageKey);
+          } else if (!(rejoinErr instanceof ApiError)) {
+            // Network error on rejoin — restore active or completed local cache smoothly
+            const activeCached = getCachedItem<{
+              roomState: RoomPublicState;
+              personalState: StudentPersonalState;
+            }>(activeCacheKey);
+            if (activeCached) {
+              setSessionToken(savedToken);
+              setRoomState(activeCached.roomState);
+              setPersonalState(activeCached.personalState);
+              setLoading(false);
+              return;
+            }
           }
         }
       }
@@ -178,16 +264,25 @@ export default function StudentPlayPage() {
       } else if (err instanceof ApiError) {
         setFatalError(err.message);
       } else {
-        // Fallback to completed cache only if offline/unreachable (24h TTL)
-        const cached = getCachedItem<{
+        const completedCached = getCachedItem<{
           roomState: RoomPublicState;
           personalState: StudentPersonalState;
           answerKey: AnswerKeyEntry[];
         }>(resultStorageKey);
-        if (cached) {
-          setRoomState(cached.roomState);
-          setPersonalState(cached.personalState);
-          setAnswerKey(cached.answerKey || []);
+        const activeCached = getCachedItem<{
+          roomState: RoomPublicState;
+          personalState: StudentPersonalState;
+        }>(activeCacheKey);
+
+        if (completedCached) {
+          setRoomState(completedCached.roomState);
+          setPersonalState(completedCached.personalState);
+          setAnswerKey(completedCached.answerKey || []);
+        } else if (activeCached) {
+          const savedToken = getCachedItem<string>(tokenStorageKey) || '';
+          if (savedToken) setSessionToken(savedToken);
+          setRoomState(activeCached.roomState);
+          setPersonalState(activeCached.personalState);
         } else {
           setFatalError('Unable to load classroom session.');
         }
@@ -195,137 +290,74 @@ export default function StudentPlayPage() {
     } finally {
       setLoading(false);
     }
-  }, [roomCode, tokenStorageKey, resultStorageKey]);
+  }, [roomCode, tokenStorageKey, resultStorageKey, activeCacheKey, answersStorageKey, pendingSubmitKey]);
 
   useEffect(() => {
     bootstrapRoom();
   }, [bootstrapRoom]);
 
-  useEffect(() => {
-    if (!roomCode || !sessionToken || roomDeleted) return;
-
-    const socket = createSnapSocket();
-    socketRef.current = socket;
-
-    const joinStudentRoom = () => {
-      socket.emit(
-        'room:join_student',
-        { roomCode, sessionToken },
-        (ack: {
-          ok?: boolean;
-          roomState?: RoomPublicState;
-          personalState?: StudentPersonalState;
-          answerKey?: AnswerKeyEntry[];
-        }) => {
-          if (ack?.ok) {
-            if (ack.roomState) setRoomState(ack.roomState);
-            if (ack.personalState) setPersonalState(ack.personalState);
-            if (ack.answerKey?.length) setAnswerKey(ack.answerKey);
-          }
-        }
-      );
-    };
-
-    socket.on('connect', joinStudentRoom);
-
-    socket.on('room:state', (nextRoomState: RoomPublicState) => {
-      setRoomState(nextRoomState);
-      if (nextRoomState.answerKey?.length) {
-        setAnswerKey(nextRoomState.answerKey);
-      }
-    });
-
-    socket.on(
-      'student:personal',
-      (payload: { personalState: StudentPersonalState; answerKey?: AnswerKeyEntry[] }) => {
-        if (payload?.personalState) {
-          setPersonalState(payload.personalState);
-        }
-        if (payload?.answerKey?.length) {
-          setAnswerKey(payload.answerKey);
-        }
-      }
-    );
-
-    socket.on('session:deleted', () => {
-      clearRoomCache(roomCode);
-      setSessionToken('');
-      setPersonalState(null);
-      setRoomState(null);
-      setRoomDeleted(true);
-      socket.disconnect();
-    });
-
-    return () => {
-      socket.disconnect();
-      socketRef.current = null;
-    };
-  }, [roomCode, sessionToken, roomDeleted]);
-
-  useEffect(() => {
-    if (roomState && personalState) {
-      persistCompletedCache(roomState, personalState, answerKey);
+  const syncDraftsToServer = useCallback(async () => {
+    if (
+      !roomCode ||
+      !sessionToken ||
+      !isOnline ||
+      roomState?.status !== 'active' ||
+      isDoneStatus(personalState?.status)
+    ) {
+      return;
     }
-  }, [roomState, personalState, answerKey, persistCompletedCache]);
-
-  async function handleJoinSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setJoinError('');
-    setJoining(true);
-
-    try {
-      const res = await apiFetch<{
-        sessionToken: string;
-        roomState: RoomPublicState;
-        personalState: StudentPersonalState;
-        answerKey: AnswerKeyEntry[];
-      }>(`/api/sessions/${encodeURIComponent(roomCode)}/join`, {
-        method: 'POST',
-        body: JSON.stringify({
-          studentName: studentName.trim(),
-          rollNumber: rollNumber.trim(),
-        }),
-      });
-
-      setCachedItem(tokenStorageKey, res.sessionToken, TTL_IN_PROGRESS_MS);
-      setSessionToken(res.sessionToken);
-      setRoomState(res.roomState);
-      setPersonalState(res.personalState);
-      setAnswerKey(res.answerKey || []);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        clearRoomCache(roomCode);
-        setRoomDeleted(true);
-      } else if (err instanceof ApiError) {
-        setJoinError(err.message);
-      } else {
-        setJoinError('Could not join room. Please check your connection.');
-      }
-    } finally {
-      setJoining(false);
-    }
-  }
-
-  function handleSelectOption(questionId: number, optionIndex: number) {
-    setDraftAnswers((prev) => {
-      const next = { ...prev, [questionId]: optionIndex };
-      setCachedItem(answersStorageKey, next, TTL_IN_PROGRESS_MS);
-      return next;
-    });
-  }
-
-  const submitAllAnswers = useCallback(async () => {
-    if (!sessionToken || submitting) return;
-    if (personalState?.status === 'submitted') return;
-
-    setSubmitting(true);
-    setSubmitError('');
-    setConfirmSubmitOpen(false);
 
     const payloadAnswers: Record<string, number> = {};
     for (const [qId, opt] of Object.entries(draftAnswersRef.current)) {
       payloadAnswers[String(qId)] = Number(opt);
     }
+
+    try {
+      const socket = socketRef.current;
+      if (socket && socket.connected) {
+        await new Promise<void>((resolve, reject) => {
+          socket.emit(
+            'student:sync_draft',
+            { roomCode, sessionToken, answers: payloadAnswers },
+            (ack: { ok?: boolean; error?: string }) => {
+              if (ack?.ok) resolve();
+              else reject(new Error(ack?.error || 'Draft sync failed'));
+            }
+          );
+        });
+      } else {
+        await apiFetch(`/api/sessions/${encodeURIComponent(roomCode)}/draft`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionToken, answers: payloadAnswers }),
+        });
+      }
+      draftDirtyRef.current = false;
+    } catch {
+      // Keep dirty flag true; will retry on next periodic sync or reconnect
+    }
+  }, [roomCode, sessionToken, isOnline, roomState?.status, personalState?.status]);
+
+  const submitAllAnswers = useCallback(async () => {
+    if (!sessionToken || submitting) return;
+    if (isDoneStatus(personalState?.status)) return;
+
+    const payloadAnswers: Record<string, number> = {};
+    for (const [qId, opt] of Object.entries(draftAnswersRef.current)) {
+      payloadAnswers[String(qId)] = Number(opt);
+    }
+
+    // If offline right now, queue submission cleanly and notify user non-blockingly
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setPendingSubmit(true);
+      setCachedItem(pendingSubmitKey, true, TTL_IN_PROGRESS_MS);
+      setConfirmSubmitOpen(false);
+      setSubmitError('');
+      return;
+    }
+
+    setSubmitting(true);
+    setSubmitError('');
+    setConfirmSubmitOpen(false);
 
     try {
       const socket = socketRef.current;
@@ -376,7 +408,11 @@ export default function StudentPlayPage() {
       setPersonalState(res.personalState);
       setRoomState(res.roomState);
       setAnswerKey(res.answerKey || []);
+      setPendingSubmit(false);
+      draftDirtyRef.current = false;
       removeCachedItem(answersStorageKey);
+      removeCachedItem(pendingSubmitKey);
+      removeCachedItem(activeCacheKey);
       setCachedItem(tokenStorageKey, sessionToken, TTL_COMPLETED_MS);
       setCachedItem(
         resultStorageKey,
@@ -391,8 +427,12 @@ export default function StudentPlayPage() {
       if (err instanceof ApiError && err.status === 404) {
         clearRoomCache(roomCode);
         setRoomDeleted(true);
+      } else if (!(err instanceof ApiError)) {
+        // Network error during submit — queue for automatic flush upon reconnect
+        setPendingSubmit(true);
+        setCachedItem(pendingSubmitKey, true, TTL_IN_PROGRESS_MS);
       } else {
-        setSubmitError(err instanceof Error ? err.message : 'Failed to submit quiz');
+        setSubmitError(err.message);
       }
     } finally {
       setSubmitting(false);
@@ -403,17 +443,202 @@ export default function StudentPlayPage() {
     submitting,
     personalState?.status,
     answersStorageKey,
+    pendingSubmitKey,
+    activeCacheKey,
     tokenStorageKey,
     resultStorageKey,
   ]);
+
+  // Socket.IO connection + automatic reconnect flush
+  useEffect(() => {
+    if (!roomCode || !sessionToken || roomDeleted) return;
+
+    const socket = createSnapSocket();
+    socketRef.current = socket;
+
+    const joinStudentRoom = () => {
+      socket.emit(
+        'room:join_student',
+        { roomCode, sessionToken },
+        (ack: {
+          ok?: boolean;
+          roomState?: RoomPublicState;
+          personalState?: StudentPersonalState;
+          answerKey?: AnswerKeyEntry[];
+        }) => {
+          if (ack?.ok) {
+            if (ack.roomState) setRoomState(ack.roomState);
+            if (ack.personalState) setPersonalState(ack.personalState);
+            if (ack.answerKey?.length) setAnswerKey(ack.answerKey);
+          }
+        }
+      );
+
+      if (draftDirtyRef.current) {
+        syncDraftsToServer();
+      }
+      if (getCachedItem<boolean>(pendingSubmitKey)) {
+        submitAllAnswers();
+      }
+    };
+
+    socket.on('connect', () => {
+      setIsOnline(true);
+      joinStudentRoom();
+    });
+
+    socket.on('room:state', (nextRoomState: RoomPublicState) => {
+      setRoomState(nextRoomState);
+      if (nextRoomState.answerKey?.length) {
+        setAnswerKey(nextRoomState.answerKey);
+      }
+    });
+
+    socket.on(
+      'student:personal',
+      (payload: { personalState: StudentPersonalState; answerKey?: AnswerKeyEntry[] }) => {
+        if (payload?.personalState) {
+          setPersonalState(payload.personalState);
+        }
+        if (payload?.answerKey?.length) {
+          setAnswerKey(payload.answerKey);
+        }
+      }
+    );
+
+    socket.on('session:deleted', () => {
+      clearRoomCache(roomCode);
+      setSessionToken('');
+      setPersonalState(null);
+      setRoomState(null);
+      setPendingSubmit(false);
+      setRoomDeleted(true);
+      socket.disconnect();
+    });
+
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+    };
+  }, [roomCode, sessionToken, roomDeleted, pendingSubmitKey, syncDraftsToServer, submitAllAnswers]);
+
+  // Flush pending drafts or queued submission whenever browser comes back online
+  useEffect(() => {
+    if (!isOnline || !sessionToken || roomDeleted) return;
+    if (pendingSubmit) {
+      submitAllAnswers();
+    } else if (draftDirtyRef.current) {
+      syncDraftsToServer();
+    }
+  }, [isOnline, sessionToken, roomDeleted, pendingSubmit, submitAllAnswers, syncDraftsToServer]);
+
+  // Debounced draft sync (2s after answer change) + 15s periodic backup sync
+  useEffect(() => {
+    if (
+      !sessionToken ||
+      roomState?.status !== 'active' ||
+      isDoneStatus(personalState?.status)
+    ) {
+      return;
+    }
+
+    const debounceTimer = setTimeout(() => {
+      if (draftDirtyRef.current) {
+        syncDraftsToServer();
+      }
+    }, 2000);
+
+    return () => clearTimeout(debounceTimer);
+  }, [draftAnswers, sessionToken, roomState?.status, personalState?.status, syncDraftsToServer]);
+
+  useEffect(() => {
+    if (
+      !sessionToken ||
+      roomState?.status !== 'active' ||
+      isDoneStatus(personalState?.status)
+    ) {
+      return;
+    }
+
+    const interval = setInterval(() => {
+      if (draftDirtyRef.current) {
+        syncDraftsToServer();
+      }
+    }, 15000);
+
+    return () => clearInterval(interval);
+  }, [sessionToken, roomState?.status, personalState?.status, syncDraftsToServer]);
+
+  useEffect(() => {
+    if (roomState && personalState) {
+      persistCaches(roomState, personalState, answerKey);
+    }
+  }, [roomState, personalState, answerKey, persistCaches]);
+
+  async function handleJoinSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setJoinError('');
+    setJoining(true);
+
+    try {
+      const res = await apiFetch<{
+        sessionToken: string;
+        roomState: RoomPublicState;
+        personalState: StudentPersonalState;
+        answerKey: AnswerKeyEntry[];
+      }>(`/api/sessions/${encodeURIComponent(roomCode)}/join`, {
+        method: 'POST',
+        body: JSON.stringify({
+          studentName: studentName.trim(),
+          rollNumber: rollNumber.trim(),
+        }),
+      });
+
+      setCachedItem(tokenStorageKey, res.sessionToken, TTL_IN_PROGRESS_MS);
+      setSessionToken(res.sessionToken);
+      setRoomState(res.roomState);
+      setPersonalState(res.personalState);
+      setAnswerKey(res.answerKey || []);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        clearRoomCache(roomCode);
+        setRoomDeleted(true);
+      } else if (err instanceof ApiError) {
+        setJoinError(err.message);
+      } else {
+        setJoinError('Could not join room. Please check your connection.');
+      }
+    } finally {
+      setJoining(false);
+    }
+  }
+
+  function handleSelectOption(questionId: number, optionIndex: number) {
+    draftDirtyRef.current = true;
+    setDraftAnswers((prev) => {
+      const next = { ...prev, [questionId]: optionIndex };
+      setCachedItem(answersStorageKey, next, TTL_IN_PROGRESS_MS);
+      return next;
+    });
+  }
+
+  function handleTimerExpireWithJitter() {
+    if (jitterTimerRef.current) return;
+    const jitterMs = Math.floor(Math.random() * 1500);
+    jitterTimerRef.current = setTimeout(() => {
+      jitterTimerRef.current = null;
+      submitAllAnswers();
+    }, jitterMs);
+  }
 
   const questions = roomState?.questions || [];
   const totalQuestions = roomState?.totalQuestions || questions.length;
   const answeredCount = questions.filter((q) => draftAnswers[q.id] !== undefined).length;
   const activeQuestion = questions[currentIdx] || questions[0] || null;
+  const isFinalQuestion = currentIdx >= Math.max(0, questions.length - 1);
 
   const isSubmittedOrFinished =
-    personalState?.status === 'submitted' || roomState?.status === 'finished';
+    isDoneStatus(personalState?.status) || roomState?.status === 'finished';
 
   const displayedRankings = showAllRankings
     ? roomState?.rankings || []
@@ -672,17 +897,57 @@ export default function StudentPlayPage() {
           </div>
         ) : !isSubmittedOrFinished && activeQuestion ? (
           <div className="space-y-4">
+            {/* Non-blocking Offline / Pending Sync Banner */}
+            {(!isOnline || pendingSubmit) && (
+              <div
+                role="status"
+                className="flex items-center gap-2.5 rounded-control border border-amber-300 bg-amberRank-tint px-4 py-2.5 text-xs font-semibold text-amber-900"
+              >
+                <WifiOff className="h-4 w-4 shrink-0 text-amberRank" />
+                <span>
+                  {pendingSubmit
+                    ? 'Waiting for connection — your saved answers will submit automatically when reconnected.'
+                    : 'Offline — answers saved locally, will sync when reconnected.'}
+                </span>
+              </div>
+            )}
+
+            {/* Top Control Card: Timer + Progress + Primary Submit Quiz Button */}
             <div className="rounded-card border border-hairline bg-surface p-4 shadow-sm sm:p-5">
-              <CountdownBar
-                startedAtMs={roomState?.startedAtMs ?? null}
-                endsAtMs={roomState?.endsAtMs ?? null}
-                serverNowMs={roomState?.serverNowMs ?? Date.now()}
-                totalTimeMinutes={roomState?.totalTimeMinutes ?? null}
-                isActive={roomState?.status === 'active'}
-                onExpire={() => {
-                  submitAllAnswers();
-                }}
-              />
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-[180px] flex-1">
+                  <CountdownBar
+                    startedAtMs={roomState?.startedAtMs ?? null}
+                    endsAtMs={roomState?.endsAtMs ?? null}
+                    serverNowMs={roomState?.serverNowMs ?? Date.now()}
+                    totalTimeMinutes={roomState?.totalTimeMinutes ?? null}
+                    isActive={roomState?.status === 'active'}
+                    onExpire={handleTimerExpireWithJitter}
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    if (answeredCount < totalQuestions) {
+                      setConfirmSubmitOpen(true);
+                    } else {
+                      submitAllAnswers();
+                    }
+                  }}
+                  className="inline-flex h-10 shrink-0 items-center gap-2 rounded-control bg-brand px-4 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-60"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {submitting
+                      ? 'Submitting...'
+                      : pendingSubmit
+                      ? 'Queued...'
+                      : 'Submit Quiz'}
+                  </span>
+                </button>
+              </div>
 
               <div className="mt-4 flex items-center justify-between gap-2 text-xs text-ink-secondary">
                 <span className="font-semibold">
@@ -718,6 +983,7 @@ export default function StudentPlayPage() {
               </div>
             </div>
 
+            {/* Active Question Card */}
             <div className="rounded-card border border-hairline bg-surface p-5 shadow-sm sm:p-6">
               <span className="inline-block rounded-control bg-slate-100 px-2.5 py-1 font-mono text-xs font-bold text-ink">
                 Question {currentIdx + 1}
@@ -767,6 +1033,7 @@ export default function StudentPlayPage() {
               </div>
             )}
 
+            {/* Bottom Navigation: Previous (left) & Next / Review & Submit (right) */}
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
@@ -778,7 +1045,7 @@ export default function StudentPlayPage() {
                 <span>Previous</span>
               </button>
 
-              {currentIdx < questions.length - 1 ? (
+              {!isFinalQuestion ? (
                 <button
                   type="button"
                   onClick={() => setCurrentIdx((i) => Math.min(questions.length - 1, i + 1))}
@@ -788,29 +1055,22 @@ export default function StudentPlayPage() {
                   <ChevronRight className="h-4 w-4" />
                 </button>
               ) : (
-                <div className="w-2" />
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setConfirmSubmitOpen(true)}
+                  className="inline-flex h-11 items-center gap-2 rounded-control border border-brand bg-brand-tint px-5 text-sm font-semibold text-brand transition-colors hover:bg-blue-100 disabled:opacity-60"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>Review &amp; Submit</span>
+                </button>
               )}
-
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => {
-                  if (answeredCount < totalQuestions) {
-                    setConfirmSubmitOpen(true);
-                  } else {
-                    submitAllAnswers();
-                  }
-                }}
-                className="inline-flex h-11 items-center gap-2 rounded-control bg-brand px-5 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-60"
-              >
-                <Send className="h-4 w-4" />
-                <span>{submitting ? 'Submitting...' : 'Submit Quiz'}</span>
-              </button>
             </div>
           </div>
         ) : (
           (() => {
-            const submitted = personalState.status === 'submitted';
+            const submitted = isDoneStatus(personalState.status);
+            const wasAutoSubmitted = personalState.status === 'auto_submitted';
             const accuracy =
               personalState.totalQuestions > 0
                 ? Math.round((personalState.correctCount / personalState.totalQuestions) * 100)
@@ -824,7 +1084,9 @@ export default function StudentPlayPage() {
                     <Trophy className="h-7 w-7" />
                   </div>
                   <p className="mt-3 text-xs font-semibold uppercase tracking-wider text-ink-muted">
-                    {roomState?.status === 'finished'
+                    {wasAutoSubmitted
+                      ? `Auto-Submitted · ${roomState?.quizTitle}`
+                      : roomState?.status === 'finished'
                       ? `Final Results · ${roomState.quizTitle}`
                       : `Submitted · ${roomState?.quizTitle}`}
                   </p>
@@ -834,6 +1096,12 @@ export default function StudentPlayPage() {
                   <p className="font-mono text-xs text-ink-secondary">
                     {personalState.rollNumber}
                   </p>
+
+                  {wasAutoSubmitted && (
+                    <div className="mt-4 rounded-control border border-amber-200 bg-amberRank-tint px-3.5 py-2 text-xs font-medium text-amber-900">
+                      Time expired or the host ended the session — your saved answers were automatically submitted and graded.
+                    </div>
+                  )}
 
                   {submitted ? (
                     <div className="mt-6 grid grid-cols-3 gap-2.5">
@@ -1072,6 +1340,7 @@ export default function StudentPlayPage() {
         )}
       </main>
 
+      {/* Review & Submit Confirmation Modal */}
       {confirmSubmitOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
@@ -1081,13 +1350,18 @@ export default function StudentPlayPage() {
             className="w-full max-w-sm rounded-card border border-hairline bg-surface p-6 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-lg font-bold text-ink">Submit incomplete quiz?</h3>
+            <h3 className="text-lg font-bold text-ink">
+              {answeredCount < totalQuestions ? 'Submit incomplete quiz?' : 'Ready to submit?'}
+            </h3>
             <p className="mt-2 text-sm text-ink-secondary">
               You have answered{' '}
               <span className="font-semibold text-ink">
                 {answeredCount} of {totalQuestions}
               </span>{' '}
-              questions. Unanswered questions earn 0 points.
+              questions.
+              {answeredCount < totalQuestions
+                ? ' Unanswered questions earn 0 points.'
+                : ' Once submitted, your answers are locked and graded.'}
             </p>
             <div className="mt-5 flex justify-end gap-2.5">
               <button
@@ -1095,7 +1369,7 @@ export default function StudentPlayPage() {
                 onClick={() => setConfirmSubmitOpen(false)}
                 className="h-10 rounded-control border border-hairline bg-surface px-4 text-sm font-semibold text-ink-secondary hover:bg-slate-50"
               >
-                Review Answers
+                Keep Reviewing
               </button>
               <button
                 type="button"
@@ -1103,7 +1377,7 @@ export default function StudentPlayPage() {
                 onClick={submitAllAnswers}
                 className="h-10 rounded-control bg-brand px-4 text-sm font-semibold text-white hover:bg-brand-hover disabled:opacity-60"
               >
-                Submit Anyway
+                {submitting ? 'Submitting...' : 'Confirm Submit'}
               </button>
             </div>
           </div>

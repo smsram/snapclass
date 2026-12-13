@@ -114,8 +114,18 @@ export function getRoomResultKey(roomCode: string): string {
   return `snapclass_result_${roomCode.trim().toUpperCase()}`;
 }
 
+export function getRoomActiveCacheKey(roomCode: string): string {
+  return `snapclass_active_${roomCode.trim().toUpperCase()}`;
+}
+
+export function getRoomPendingSubmitKey(roomCode: string): string {
+  return `snapclass_pending_submit_${roomCode.trim().toUpperCase()}`;
+}
+
 export function clearRoomCache(roomCode: string): void {
   removeCachedItem(getRoomTokenKey(roomCode));
   removeCachedItem(getRoomAnswersKey(roomCode));
   removeCachedItem(getRoomResultKey(roomCode));
+  removeCachedItem(getRoomActiveCacheKey(roomCode));
+  removeCachedItem(getRoomPendingSubmitKey(roomCode));
 }

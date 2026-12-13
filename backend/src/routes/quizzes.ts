@@ -76,7 +76,7 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const [sessionRows] = await dbQuery<RowDataPacket[]>(
       `SELECT s.id, s.quiz_id, s.room_code, s.room_name, s.status, s.total_time_minutes, s.created_at,
               COUNT(p.id) AS participant_count,
-              SUM(CASE WHEN p.status = 'submitted' THEN 1 ELSE 0 END) AS submitted_count
+              SUM(CASE WHEN p.status IN ('submitted', 'auto_submitted') THEN 1 ELSE 0 END) AS submitted_count
        FROM sessions s
        INNER JOIN quizzes q ON q.id = s.quiz_id
        LEFT JOIN participants p ON p.session_id = s.id

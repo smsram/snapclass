@@ -13,6 +13,71 @@ import {
 
 const SUBMISSION_GRACE_MS = 10_000;
 
+export function isSubmittedStatus(status: string): boolean {
+  return status === 'submitted' || status === 'auto_submitted';
+}
+
+function parseDraftAnswers(raw: unknown): Record<string, number> {
+  if (!raw) return {};
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const cleaned: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const opt = Number(v);
+    if (Number.isInteger(opt) && opt >= 0 && opt <= 3) {
+      cleaned[String(k)] = opt;
+    }
+  }
+  return cleaned;
+}
+
+function gradeAnswersAgainstSnapshot(
+  questions: QuestionSnapshot[],
+  answers: Record<string, number>
+): {
+  correctCount: number;
+  gradedResponses: Array<{
+    questionId: number;
+    selectedOption: number;
+    isCorrect: boolean;
+    pointsAwarded: number;
+  }>;
+} {
+  let correctCount = 0;
+  const gradedResponses: Array<{
+    questionId: number;
+    selectedOption: number;
+    isCorrect: boolean;
+    pointsAwarded: number;
+  }> = [];
+
+  for (const q of questions) {
+    const rawChoice = answers[String(q.id)];
+    if (rawChoice === undefined || rawChoice === null) continue;
+    const selectedOption = Number(rawChoice);
+    if (!Number.isInteger(selectedOption) || selectedOption < 0 || selectedOption > 3) continue;
+
+    const isCorrect = selectedOption === q.correct_option_index;
+    if (isCorrect) correctCount += 1;
+
+    gradedResponses.push({
+      questionId: q.id,
+      selectedOption,
+      isCorrect,
+      pointsAwarded: isCorrect ? 1 : 0,
+    });
+  }
+
+  return { correctCount, gradedResponses };
+}
+
 interface LoadedSession {
   id: number;
   quiz_id: number;
@@ -220,15 +285,9 @@ function scheduleSessionEndTimer(
   const timer = setTimeout(async () => {
     sessionTimers.delete(sessionId);
     try {
-      const [rows] = await dbQuery<RowDataPacket[]>(
-        `SELECT status FROM sessions WHERE id = ? LIMIT 1`,
-        [sessionId]
-      );
-      if (rows.length > 0 && String(rows[0].status) === 'active') {
-        await dbQuery(
-          `UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`,
-          [sessionId]
-        );
+      const session = await loadSessionByRoomCode(roomCode);
+      if (session && session.id === sessionId && session.status === 'active') {
+        await finalizeSessionAndGradePending(session);
         await broadcastRoomState(roomCode);
       }
     } catch (err) {
@@ -237,6 +296,99 @@ function scheduleSessionEndTimer(
   }, delay);
 
   sessionTimers.set(sessionId, timer);
+}
+
+export async function finalizeSessionAndGradePending(
+  session: LoadedSession,
+  endedAt = new Date()
+): Promise<void> {
+  clearSessionTimer(session.id);
+
+  await withTransaction(async (conn) => {
+    const [sessRows] = await conn.query<RowDataPacket[]>(
+      `SELECT status, started_at, total_time_minutes FROM sessions WHERE id = ? LIMIT 1 FOR UPDATE`,
+      [session.id]
+    );
+    if (sessRows.length === 0) return;
+
+    const currentStatus = String(sessRows[0].status);
+    if (currentStatus !== 'finished') {
+      await conn.query(`UPDATE sessions SET status = 'finished' WHERE id = ?`, [session.id]);
+    }
+
+    const startedAtRaw = sessRows[0].started_at ? new Date(sessRows[0].started_at) : session.started_at;
+    if (!startedAtRaw) {
+      // Session was never started; leave participants as-is
+      return;
+    }
+
+    const totalMinutes =
+      sessRows[0].total_time_minutes !== null &&
+      sessRows[0].total_time_minutes !== undefined &&
+      Number(sessRows[0].total_time_minutes) > 0
+        ? Number(sessRows[0].total_time_minutes)
+        : session.total_time_minutes;
+
+    const deadlineMs =
+      totalMinutes && totalMinutes > 0
+        ? startedAtRaw.getTime() + totalMinutes * 60_000
+        : endedAt.getTime();
+    const effectiveEndMs = Math.min(endedAt.getTime(), deadlineMs);
+
+    const [pendingRows] = await conn.query<RowDataPacket[]>(
+      `SELECT id, draft_answers_json, created_at
+       FROM participants
+       WHERE session_id = ? AND status = 'in_progress'
+       FOR UPDATE`,
+      [session.id]
+    );
+
+    for (const pRow of pendingRows) {
+      const participantId = Number(pRow.id);
+      const draftAnswers = parseDraftAnswers(pRow.draft_answers_json);
+      const { correctCount, gradedResponses } = gradeAnswersAgainstSnapshot(
+        session.questions,
+        draftAnswers
+      );
+      const totalScore = correctCount;
+
+      const createdAtMs = new Date(pRow.created_at).getTime();
+      const effectiveStartMs = Math.max(startedAtRaw.getTime(), createdAtMs);
+      const completionTimeMs = Math.max(1, effectiveEndMs - effectiveStartMs);
+
+      for (const item of gradedResponses) {
+        await conn.query<ResultSetHeader>(
+          `INSERT INTO responses (session_id, participant_id, question_id, selected_option, is_correct, points_awarded, answered_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE
+             selected_option = VALUES(selected_option),
+             is_correct = VALUES(is_correct),
+             points_awarded = VALUES(points_awarded),
+             answered_at = VALUES(answered_at)`,
+          [
+            session.id,
+            participantId,
+            item.questionId,
+            item.selectedOption,
+            item.isCorrect ? 1 : 0,
+            item.pointsAwarded,
+            endedAt,
+          ]
+        );
+      }
+
+      await conn.query(
+        `UPDATE participants
+         SET status = 'auto_submitted',
+             total_score = ?,
+             correct_count = ?,
+             completion_time_ms = ?,
+             submitted_at = ?
+         WHERE id = ? AND status = 'in_progress'`,
+        [totalScore, correctCount, completionTimeMs, endedAt, participantId]
+      );
+    }
+  });
 }
 
 export async function reconcileSessionState(session: LoadedSession): Promise<LoadedSession> {
@@ -248,11 +400,7 @@ export async function reconcileSessionState(session: LoadedSession): Promise<Loa
   const elapsedMs = Date.now() - session.started_at.getTime();
 
   if (elapsedMs >= limitWithGraceMs) {
-    await dbQuery(
-      `UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`,
-      [session.id]
-    );
-    clearSessionTimer(session.id);
+    await finalizeSessionAndGradePending(session);
     return { ...session, status: 'finished' };
   }
 
@@ -273,7 +421,7 @@ async function fetchSessionParticipants(sessionId: number, totalQuestions: numbe
      FROM participants
      WHERE session_id = ?
      ORDER BY
-       CASE WHEN status = 'submitted' THEN 0 ELSE 1 END ASC,
+       CASE WHEN status IN ('submitted', 'auto_submitted') THEN 0 ELSE 1 END ASC,
        correct_count DESC,
        total_score DESC,
        COALESCE(completion_time_ms, 2147483647) ASC,
@@ -287,7 +435,7 @@ async function fetchSessionParticipants(sessionId: number, totalQuestions: numbe
   let rankCounter = 0;
   for (const r of rows) {
     const status = String(r.status) as ParticipantStatus;
-    const isSubmitted = status === 'submitted';
+    const isSubmitted = isSubmittedStatus(status);
     const rank = isSubmitted ? ++rankCounter : null;
     const completionTimeMs =
       r.completion_time_ms !== null && r.completion_time_ms !== undefined
@@ -412,12 +560,12 @@ export async function buildPersonalStudentState(
   const totalQuestions = session.questions.length;
 
   const [pRows] = await dbQuery<RowDataPacket[]>(
-    `SELECT id, student_name, roll_number, session_token, status,
+    `SELECT id, student_name, roll_number, session_token, status, draft_answers_json,
             total_score, correct_count, completion_time_ms, submitted_at
      FROM participants
      WHERE session_id = ?
      ORDER BY
-       CASE WHEN status = 'submitted' THEN 0 ELSE 1 END ASC,
+       CASE WHEN status IN ('submitted', 'auto_submitted') THEN 0 ELSE 1 END ASC,
        correct_count DESC,
        total_score DESC,
        COALESCE(completion_time_ms, 2147483647) ASC,
@@ -430,7 +578,7 @@ export async function buildPersonalStudentState(
 
   const participantId = Number(meRow.id);
   const status = String(meRow.status) as ParticipantStatus;
-  const submittedRows = pRows.filter((r) => String(r.status) === 'submitted');
+  const submittedRows = pRows.filter((r) => isSubmittedStatus(String(r.status)));
   const rankIdx = submittedRows.findIndex((r) => Number(r.id) === participantId);
   const rank = rankIdx !== -1 ? rankIdx + 1 : null;
 
@@ -442,8 +590,14 @@ export async function buildPersonalStudentState(
   for (const r of respRows) {
     myAnswers[Number(r.question_id)] = Number(r.selected_option);
   }
+  if (!isSubmittedStatus(status) && Object.keys(myAnswers).length === 0) {
+    const drafts = parseDraftAnswers(meRow.draft_answers_json);
+    for (const [qId, opt] of Object.entries(drafts)) {
+      myAnswers[Number(qId)] = opt;
+    }
+  }
 
-  const revealAnswerKey = status === 'submitted' || session.status === 'finished';
+  const revealAnswerKey = isSubmittedStatus(status) || session.status === 'finished';
   const answerKey = revealAnswerKey
     ? session.questions.map((q) => ({
         id: q.id,
@@ -689,12 +843,45 @@ export async function finishQuizSession(
     throw new Error('Room not found or unauthorized');
   }
 
-  clearSessionTimer(session.id);
-  await dbQuery(`UPDATE sessions SET status = 'finished' WHERE id = ?`, [session.id]);
+  await finalizeSessionAndGradePending(session);
   await broadcastRoomState(session.room_code);
 
   const states = await buildRoomStates(session.room_code);
   return states!.hostState;
+}
+
+export async function saveParticipantDraftAnswers(params: {
+  roomCode: string;
+  sessionToken: string;
+  answers: Record<string, number>;
+}): Promise<{ saved: boolean; status: SessionStatus }> {
+  const rawSession = await loadSessionByRoomCode(params.roomCode);
+  if (!rawSession) {
+    throw new Error('Room not found');
+  }
+  const session = await reconcileSessionState(rawSession);
+  if (session.status !== 'active') {
+    return { saved: false, status: session.status };
+  }
+
+  const validQuestionIds = new Set(session.questions.map((q) => String(q.id)));
+  const cleaned: Record<string, number> = {};
+  for (const [qId, opt] of Object.entries(params.answers || {})) {
+    if (!validQuestionIds.has(String(qId))) continue;
+    const n = Number(opt);
+    if (Number.isInteger(n) && n >= 0 && n <= 3) {
+      cleaned[String(qId)] = n;
+    }
+  }
+
+  await dbQuery(
+    `UPDATE participants
+     SET draft_answers_json = ?
+     WHERE session_id = ? AND session_token = ? AND status = 'in_progress'`,
+    [JSON.stringify(cleaned), session.id, params.sessionToken]
+  );
+
+  return { saved: true, status: session.status };
 }
 
 export async function submitStudentQuiz(params: {
@@ -714,12 +901,12 @@ export async function submitStudentQuiz(params: {
 
   const session = await reconcileSessionState(rawSession);
 
-  // Check if student already submitted — return idempotently so double-clicks / auto-submit race never errors
+  // Idempotent return if participant was already submitted or auto-submitted
   const existingCheck = await buildPersonalStudentState(session.room_code, sessionToken);
   if (!existingCheck) {
     throw new Error('Invalid student session token');
   }
-  if (existingCheck.personalState.status === 'submitted') {
+  if (isSubmittedStatus(existingCheck.personalState.status)) {
     const states = await buildRoomStates(session.room_code);
     return {
       personalState: existingCheck.personalState,
@@ -737,41 +924,26 @@ export async function submitStudentQuiz(params: {
     const deadlineMs =
       session.started_at.getTime() + session.total_time_minutes * 60_000 + SUBMISSION_GRACE_MS;
     if (submittedAt.getTime() > deadlineMs) {
-      await dbQuery(`UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`, [
-        session.id,
-      ]);
-      clearSessionTimer(session.id);
+      await finalizeSessionAndGradePending(session, submittedAt);
       await broadcastRoomState(session.room_code);
+      const afterFinalize = await buildPersonalStudentState(session.room_code, sessionToken);
+      const states = await buildRoomStates(session.room_code);
+      if (afterFinalize && isSubmittedStatus(afterFinalize.personalState.status)) {
+        return {
+          personalState: afterFinalize.personalState,
+          answerKey: afterFinalize.answerKey,
+          roomState: states!.publicState,
+        };
+      }
       throw new Error('Time has expired — submissions are now closed');
     }
   }
 
   // Grade strictly against the immutable session snapshot
-  let correctCount = 0;
-  const gradedResponses: Array<{
-    questionId: number;
-    selectedOption: number;
-    isCorrect: boolean;
-    pointsAwarded: number;
-  }> = [];
-
-  for (const q of session.questions) {
-    const rawChoice = answers[String(q.id)];
-    if (rawChoice === undefined || rawChoice === null) continue;
-    const selectedOption = Number(rawChoice);
-    if (!Number.isInteger(selectedOption) || selectedOption < 0 || selectedOption > 3) continue;
-
-    const isCorrect = selectedOption === q.correct_option_index;
-    if (isCorrect) correctCount += 1;
-
-    gradedResponses.push({
-      questionId: q.id,
-      selectedOption,
-      isCorrect,
-      pointsAwarded: isCorrect ? 1 : 0,
-    });
-  }
-
+  const { correctCount, gradedResponses } = gradeAnswersAgainstSnapshot(
+    session.questions,
+    answers
+  );
   const totalScore = correctCount;
 
   await withTransaction(async (conn) => {
@@ -783,7 +955,7 @@ export async function submitStudentQuiz(params: {
       throw new Error('Invalid student session token');
     }
     const pRow = pRows[0];
-    if (String(pRow.status) === 'submitted') {
+    if (isSubmittedStatus(String(pRow.status))) {
       return;
     }
 
@@ -816,12 +988,20 @@ export async function submitStudentQuiz(params: {
     await conn.query(
       `UPDATE participants
        SET status = 'submitted',
+           draft_answers_json = ?,
            total_score = ?,
            correct_count = ?,
            completion_time_ms = ?,
            submitted_at = ?
        WHERE id = ?`,
-      [totalScore, correctCount, completionTimeMs, submittedAt, participantId]
+      [
+        JSON.stringify(answers || {}),
+        totalScore,
+        correctCount,
+        completionTimeMs,
+        submittedAt,
+        participantId,
+      ]
     );
   });
 

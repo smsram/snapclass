@@ -444,25 +444,27 @@ export default function HostRoomPage() {
               </button>
             )}
 
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
-                connected
-                  ? 'bg-emerald-50 text-emerald-700'
-                  : 'bg-amberRank-tint text-amber-800'
-              }`}
-            >
-              {connected ? (
-                <>
-                  <Wifi className="h-3.5 w-3.5" />
-                  <span>Live</span>
-                </>
-              ) : (
-                <>
-                  <WifiOff className="h-3.5 w-3.5" />
-                  <span>Syncing...</span>
-                </>
-              )}
-            </span>
+            {hostState.status === 'finished' ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-ink-secondary">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>Finished</span>
+              </span>
+            ) : !connected ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-amberRank-tint px-3 py-1 text-xs font-semibold text-amber-800">
+                <WifiOff className="h-3.5 w-3.5" />
+                <span>Syncing...</span>
+              </span>
+            ) : hostState.status === 'active' ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
+                <Wifi className="h-3.5 w-3.5" />
+                <span>Live</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-tint px-3 py-1 text-xs font-semibold text-brand">
+                <Clock className="h-3.5 w-3.5" />
+                <span>Waiting</span>
+              </span>
+            )}
 
             {hostState.status === 'active' && (
               <button
@@ -719,8 +721,8 @@ export default function HostRoomPage() {
             </div>
 
             {/* Complete Live-Sorted Rankings Table */}
-            <section className="overflow-hidden rounded-card border border-hairline bg-surface shadow-sm">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-6 py-4">
+            <section className="rounded-card border border-hairline bg-surface shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-t-card border-b border-hairline px-6 py-4">
                 <div className="flex items-center gap-2.5">
                   <Trophy className="h-5 w-5 text-amberRank" />
                   <div>
@@ -797,6 +799,10 @@ export default function HostRoomPage() {
                                 <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
                                   Submitted
                                 </span>
+                              ) : row.status === 'auto_submitted' ? (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-amberRank-tint px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                                  Auto-Submitted
+                                </span>
                               ) : (
                                 <span className="inline-flex items-center rounded-full bg-brand-tint px-2.5 py-0.5 text-xs font-semibold text-brand">
                                   {hostState.status === 'finished' ? 'Not Submitted' : 'In Progress'}
@@ -804,7 +810,7 @@ export default function HostRoomPage() {
                               )}
                             </td>
                             <td className="px-5 py-3.5 text-right font-mono font-bold text-ink tabular-nums">
-                              {row.status === 'submitted' ? (
+                              {row.status === 'submitted' || row.status === 'auto_submitted' ? (
                                 <>
                                   {row.correct_count} / {hostState.totalQuestions}{' '}
                                   <span className="text-xs font-medium text-ink-muted">
@@ -816,7 +822,7 @@ export default function HostRoomPage() {
                               )}
                             </td>
                             <td className="px-5 py-3.5 text-right font-mono text-ink-secondary tabular-nums">
-                              {row.status === 'submitted'
+                              {row.status === 'submitted' || row.status === 'auto_submitted'
                                 ? formatDurationMs(row.completion_time_ms)
                                 : '—'}
                             </td>

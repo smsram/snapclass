@@ -10,6 +10,7 @@ import {
   buildRoomStates,
   finishQuizSession,
   loadSessionByRoomCode,
+  saveParticipantDraftAnswers,
   setSocketServer,
   startQuizSession,
   submitStudentQuiz,
@@ -158,6 +159,32 @@ export function registerSocketHandlers(io: SocketIOServer): void {
           ack?.({
             ok: false,
             error: err instanceof Error ? err.message : 'Could not end quiz',
+          });
+        }
+      }
+    );
+
+    socket.on(
+      'student:sync_draft',
+      async (
+        payload: {
+          roomCode?: string;
+          sessionToken?: string;
+          answers?: Record<string, number>;
+        },
+        ack?: (res: unknown) => void
+      ) => {
+        try {
+          const result = await saveParticipantDraftAnswers({
+            roomCode: String(payload?.roomCode || '').trim().toUpperCase(),
+            sessionToken: String(payload?.sessionToken || '').trim(),
+            answers: payload?.answers || {},
+          });
+          ack?.({ ok: true, ...result });
+        } catch (err) {
+          ack?.({
+            ok: false,
+            error: err instanceof Error ? err.message : 'Could not sync draft answers',
           });
         }
       }

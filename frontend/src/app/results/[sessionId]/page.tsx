@@ -53,7 +53,9 @@ export default function SessionResultsPage() {
   }
 
   const submittedRows =
-    analytics?.results.filter((r) => r.status === 'submitted') || [];
+    analytics?.results.filter(
+      (r) => r.status === 'submitted' || r.status === 'auto_submitted'
+    ) || [];
 
   const avgAccuracy =
     submittedRows.length > 0
@@ -237,6 +239,10 @@ export default function SessionResultsPage() {
                               {row.status === 'submitted' ? (
                                 <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
                                   Submitted
+                                </span>
+                              ) : row.status === 'auto_submitted' ? (
+                                <span className="inline-flex items-center rounded-full bg-amberRank-tint px-2.5 py-0.5 text-xs font-semibold text-amber-800">
+                                  Auto-Submitted
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-ink-secondary">

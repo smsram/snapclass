@@ -15,11 +15,13 @@ import {
   createSessionForQuiz,
   deleteSessionRoom,
   finishQuizSession,
+  isSubmittedStatus,
   loadQuizSnapshotData,
   loadSessionByRoomCode,
   parseSnapshotQuestions,
   reconcileSessionState,
   renameSessionRoom,
+  saveParticipantDraftAnswers,
   startQuizSession,
   submitStudentQuiz,
 } from '../services/roomEngine';
@@ -239,8 +241,20 @@ router.post('/:roomCode/join', async (req: Request, res: Response) => {
     }
 
     const studentName = parsed.data.studentName;
-    const rollNumber = parsed.data.rollNumber.toUpperCase();
+    const rollNumber = parsed.data.rollNumber.trim().replace(/\s+/g, ' ').toUpperCase();
     const sessionToken = crypto.randomUUID();
+
+    // Case-insensitive & trimmed duplicate roll enforcement
+    const [existingRoll] = await dbQuery<RowDataPacket[]>(
+      `SELECT id FROM participants WHERE session_id = ? AND UPPER(TRIM(roll_number)) = ? LIMIT 1`,
+      [session.id, rollNumber]
+    );
+    if (existingRoll.length > 0) {
+      res.status(409).json({
+        error: 'This Roll Number / ID is already registered in this session.',
+      });
+      return;
+    }
 
     try {
       await dbQuery<ResultSetHeader>(
@@ -252,8 +266,7 @@ router.post('/:roomCode/join', async (req: Request, res: Response) => {
       const mysqlErr = err as { code?: string };
       if (mysqlErr?.code === 'ER_DUP_ENTRY') {
         res.status(409).json({
-          error:
-            'That Roll Number is already joined in this session. Refreshing in the same browser automatically restores your session.',
+          error: 'This Roll Number / ID is already registered in this session.',
         });
         return;
       }
@@ -302,6 +315,28 @@ router.post('/:roomCode/rejoin', async (req: Request, res: Response) => {
   } catch (err) {
     console.error('Rejoin error:', err);
     res.status(500).json({ error: 'Failed to restore session' });
+  }
+});
+
+// Student: sync in-progress draft answers periodically
+router.post('/:roomCode/draft', async (req: Request, res: Response) => {
+  try {
+    const roomCode = String(req.params.roomCode || '').trim().toUpperCase();
+    const parsed = submitQuizSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid draft payload' });
+      return;
+    }
+
+    const result = await saveParticipantDraftAnswers({
+      roomCode,
+      sessionToken: parsed.data.sessionToken,
+      answers: parsed.data.answers,
+    });
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to sync draft answers';
+    res.status(400).json({ error: message });
   }
 });
 
@@ -360,7 +395,7 @@ async function fetchSessionAnalytics(sessionId: number, teacherId: number) {
      GROUP BY p.id, p.student_name, p.roll_number, p.status, p.total_score, p.correct_count,
               p.completion_time_ms, p.submitted_at
      ORDER BY
-       CASE WHEN p.status = 'submitted' THEN 0 ELSE 1 END ASC,
+       CASE WHEN p.status IN ('submitted', 'auto_submitted') THEN 0 ELSE 1 END ASC,
        p.correct_count DESC,
        p.total_score DESC,
        COALESCE(p.completion_time_ms, 2147483647) ASC,
@@ -372,7 +407,7 @@ async function fetchSessionAnalytics(sessionId: number, teacherId: number) {
   let rankCounter = 0;
   const results = participantRows.map((row) => {
     const status = String(row.status);
-    const isSubmitted = status === 'submitted';
+    const isSubmitted = isSubmittedStatus(status);
     const rank = isSubmitted ? ++rankCounter : null;
     const correctCount = Number(row.correct_count || 0);
     const answeredCount = Number(row.answered_count || 0);
@@ -412,7 +447,7 @@ async function fetchSessionAnalytics(sessionId: number, teacherId: number) {
       created_at: s.created_at,
       total_questions: totalQuestions,
       participant_count: results.length,
-      submitted_count: results.filter((r) => r.status === 'submitted').length,
+      submitted_count: results.filter((r) => isSubmittedStatus(r.status)).length,
     },
     results,
   };
@@ -457,6 +492,7 @@ router.get('/:sessionId/results.csv', requireTeacherAuth, async (req: Authentica
 
     const headers = [
       'Rank',
+      'Status',
       'Student Name',
       'Roll Number / ID',
       'Score',
@@ -468,15 +504,22 @@ router.get('/:sessionId/results.csv', requireTeacherAuth, async (req: Authentica
 
     const lines = [headers.map(escapeCsvCell).join(',')];
     for (const row of analytics.results) {
+      const statusLabel =
+        row.status === 'submitted'
+          ? 'Submitted'
+          : row.status === 'auto_submitted'
+          ? 'Auto-Submitted'
+          : 'In Progress';
       lines.push(
         [
           row.rank ?? '-',
+          statusLabel,
           row.student_name,
           row.roll_number,
           row.correct_count,
           analytics.session.total_questions,
           row.accuracy_percent,
-          row.status === 'submitted' ? formatDurationMs(row.completion_time_ms) : 'In Progress',
+          isSubmittedStatus(row.status) ? formatDurationMs(row.completion_time_ms) : 'In Progress',
           row.submitted_at ? new Date(row.submitted_at).toISOString() : '',
         ]
           .map(escapeCsvCell)

@@ -6,6 +6,9 @@ const TRANSIENT_DB_ERROR_CODES = new Set([
   'PROTOCOL_CONNECTION_LOST',
   'EPIPE',
   'ETIMEDOUT',
+  'ECONNREFUSED',
+  'ER_LOCK_DEADLOCK',
+  'ER_LOCK_WAIT_TIMEOUT',
 ]);
 
 function buildPoolOptions(databaseUrl: string): PoolOptions {
@@ -26,7 +29,7 @@ function buildPoolOptions(databaseUrl: string): PoolOptions {
         },
     timezone: 'Z',
     waitForConnections: true,
-    connectionLimit: 10,
+    connectionLimit: 12,
     maxIdle: 2,
     idleTimeout: 60000,
     connectTimeout: 20000,
@@ -59,26 +62,37 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function backoffDelayMs(attempt: number): number {
+  const base = attempt === 0 ? 150 : 350;
+  return base + Math.floor(Math.random() * 100);
+}
+
 export async function dbQuery<T extends QueryResult = RowDataPacket[]>(
   sql: string,
   params?: unknown[]
 ): Promise<[T, mysql.FieldPacket[]]> {
-  try {
-    return await pool.query<T>(sql, params);
-  } catch (err) {
-    if (isTransientDbError(err)) {
-      console.warn('Transient TiDB connection error, retrying query once:', (err as Error).message);
-      await sleep(150);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
       return await pool.query<T>(sql, params);
+    } catch (err) {
+      if (attempt < 2 && isTransientDbError(err)) {
+        console.warn(
+          `Transient TiDB query error (attempt ${attempt + 1}/3), retrying:`,
+          (err as Error).message
+        );
+        await sleep(backoffDelayMs(attempt));
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+  throw new Error('Database query failed after retries');
 }
 
 export async function withTransaction<T>(
   fn: (conn: PoolConnection) => Promise<T>
 ): Promise<T> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     let conn: PoolConnection | null = null;
     try {
       conn = await pool.getConnection();
@@ -110,12 +124,12 @@ export async function withTransaction<T>(
         }
       }
 
-      if (attempt === 0 && transient) {
+      if (attempt < 2 && transient) {
         console.warn(
-          'Transient TiDB transaction error, destroying connection and retrying once:',
+          `Transient TiDB transaction error (attempt ${attempt + 1}/3), destroying connection and retrying:`,
           (err as Error).message
         );
-        await sleep(150);
+        await sleep(backoffDelayMs(attempt));
         continue;
       }
       throw err;
@@ -185,7 +199,8 @@ export async function initDatabase(): Promise<void> {
       student_name VARCHAR(120) NOT NULL,
       roll_number VARCHAR(64) NOT NULL,
       session_token VARCHAR(128) NOT NULL,
-      status ENUM('in_progress', 'submitted') NOT NULL DEFAULT 'in_progress',
+      status ENUM('in_progress', 'submitted', 'auto_submitted') NOT NULL DEFAULT 'in_progress',
+      draft_answers_json LONGTEXT NULL,
       total_score INT NOT NULL DEFAULT 0,
       correct_count INT NOT NULL DEFAULT 0,
       completion_time_ms INT NULL,
@@ -252,10 +267,18 @@ export async function initDatabase(): Promise<void> {
     );
   }
 
-  if (!(await getColumnInfo('participants', 'status'))) {
+  const participantStatusCol = await getColumnInfo('participants', 'status');
+  if (!participantStatusCol) {
     await dbQuery(
-      `ALTER TABLE participants ADD COLUMN status ENUM('in_progress', 'submitted') NOT NULL DEFAULT 'in_progress'`
+      `ALTER TABLE participants ADD COLUMN status ENUM('in_progress', 'submitted', 'auto_submitted') NOT NULL DEFAULT 'in_progress'`
     );
+  } else if (!String(participantStatusCol.COLUMN_TYPE).includes('auto_submitted')) {
+    await dbQuery(
+      `ALTER TABLE participants MODIFY COLUMN status ENUM('in_progress', 'submitted', 'auto_submitted') NOT NULL DEFAULT 'in_progress'`
+    );
+  }
+  if (!(await getColumnInfo('participants', 'draft_answers_json'))) {
+    await dbQuery(`ALTER TABLE participants ADD COLUMN draft_answers_json LONGTEXT NULL`);
   }
   if (!(await getColumnInfo('participants', 'correct_count'))) {
     await dbQuery(`ALTER TABLE participants ADD COLUMN correct_count INT NOT NULL DEFAULT 0`);

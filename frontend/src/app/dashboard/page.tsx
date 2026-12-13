@@ -457,10 +457,16 @@ export default function DashboardPage() {
                   {sessionsModalQuiz.sessions.map((sess) => {
                     const badgeStyle =
                       sess.status === 'finished'
-                        ? 'bg-emerald-50 text-emerald-700'
+                        ? 'bg-slate-200/80 text-ink-secondary'
                         : sess.status === 'active'
-                        ? 'bg-amberRank-tint text-amber-800'
+                        ? 'bg-emerald-50 text-emerald-700'
                         : 'bg-brand-tint text-brand';
+                    const statusText =
+                      sess.status === 'finished'
+                        ? 'Finished'
+                        : sess.status === 'active'
+                        ? 'Live'
+                        : 'Waiting';
                     const isRenaming = renamingRoomCode === sess.room_code;
                     const displayLabel = sess.room_name || `Room #${sess.room_code}`;
 
@@ -518,7 +524,7 @@ export default function DashboardPage() {
                               <span
                                 className={`rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${badgeStyle}`}
                               >
-                                {sess.status}
+                                {statusText}
                               </span>
                               <span className="text-xs text-ink-muted">
                                 {formatTimeLimitLabel(sess.total_time_minutes)}

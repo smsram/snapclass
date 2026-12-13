@@ -1,6 +1,6 @@
 export type SessionStatus = 'waiting' | 'active' | 'finished';
 
-export type ParticipantStatus = 'in_progress' | 'submitted';
+export type ParticipantStatus = 'in_progress' | 'submitted' | 'auto_submitted';
 
 export interface TeacherUser {
   id: number;
