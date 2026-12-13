@@ -1,0 +1,839 @@
+import crypto from 'crypto';
+import { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { Server as SocketIOServer } from 'socket.io';
+import { dbQuery, withTransaction } from '../db/pool';
+import { parseOptionsJson } from '../routes/quizzes';
+import {
+  LeaderboardEntry,
+  ParticipantStatus,
+  PublicQuestion,
+  QuestionSnapshot,
+  SessionStatus,
+} from '../types';
+
+const SUBMISSION_GRACE_MS = 10_000;
+
+interface LoadedSession {
+  id: number;
+  quiz_id: number;
+  teacher_id: number;
+  quiz_title: string;
+  total_time_minutes: number | null;
+  room_code: string;
+  room_name: string | null;
+  status: SessionStatus;
+  started_at: Date | null;
+  created_at: Date;
+  questions: QuestionSnapshot[];
+}
+
+export interface RoomPublicState {
+  sessionId: number;
+  roomCode: string;
+  quizTitle: string;
+  status: SessionStatus;
+  totalTimeMinutes: number | null;
+  startedAtMs: number | null;
+  endsAtMs: number | null;
+  serverNowMs: number;
+  totalQuestions: number;
+  participantCount: number;
+  inProgressCount: number;
+  submittedCount: number;
+  questions: PublicQuestion[];
+  answerKey: Array<{
+    id: number;
+    correct_option_index: number;
+    explanation: string | null;
+  }>;
+  top5: LeaderboardEntry[];
+  rankings: LeaderboardEntry[];
+}
+
+export interface HostParticipantRow {
+  id: number;
+  student_name: string;
+  roll_number: string;
+  status: ParticipantStatus;
+  rank: number | null;
+  total_score: number;
+  correct_count: number;
+  completion_time_ms: number | null;
+  submitted_at: string | null;
+  created_at: string;
+}
+
+export interface HostRoomState extends RoomPublicState {
+  roomName: string | null;
+  participants: HostParticipantRow[];
+}
+
+export interface StudentPersonalState {
+  participantId: number;
+  studentName: string;
+  rollNumber: string;
+  status: ParticipantStatus;
+  totalScore: number;
+  correctCount: number;
+  totalQuestions: number;
+  completionTimeMs: number | null;
+  submittedAt: string | null;
+  rank: number | null;
+  totalSubmitted: number;
+  totalParticipants: number;
+  myAnswers: Record<number, number>;
+}
+
+const sessionTimers = new Map<number, NodeJS.Timeout>();
+let ioInstance: SocketIOServer | null = null;
+
+export function setSocketServer(io: SocketIOServer): void {
+  ioInstance = io;
+}
+
+export function clearSessionTimer(sessionId: number): void {
+  const existing = sessionTimers.get(sessionId);
+  if (existing) {
+    clearTimeout(existing);
+    sessionTimers.delete(sessionId);
+  }
+}
+
+export function parseSnapshotQuestions(raw: unknown): QuestionSnapshot[] {
+  if (!raw) return [];
+  let arr: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      arr = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+
+  return arr.map((item, idx) => {
+    const q = item as Record<string, unknown>;
+    return {
+      id: Number(q.id || idx + 1),
+      order_index: Number(q.order_index ?? idx),
+      question_text: String(q.question_text || ''),
+      options: parseOptionsJson(q.options),
+      correct_option_index: Number(q.correct_option_index ?? 0),
+      explanation: q.explanation ? String(q.explanation) : null,
+    };
+  });
+}
+
+export async function loadQuizSnapshotData(quizId: number): Promise<{
+  title: string;
+  totalTimeMinutes: number | null;
+  questions: QuestionSnapshot[];
+} | null> {
+  const [quizRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id, title, total_time_minutes FROM quizzes WHERE id = ? LIMIT 1`,
+    [quizId]
+  );
+  if (quizRows.length === 0) return null;
+
+  const [qRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id, order_index, question_text, options_json, correct_option_index, explanation
+     FROM questions
+     WHERE quiz_id = ?
+     ORDER BY order_index ASC, id ASC`,
+    [quizId]
+  );
+
+  const rawMinutes = quizRows[0].total_time_minutes;
+  const totalTimeMinutes =
+    rawMinutes !== null && rawMinutes !== undefined && Number(rawMinutes) > 0
+      ? Number(rawMinutes)
+      : null;
+
+  return {
+    title: String(quizRows[0].title),
+    totalTimeMinutes,
+    questions: qRows.map((q, idx) => ({
+      id: Number(q.id),
+      order_index: Number(q.order_index ?? idx),
+      question_text: String(q.question_text),
+      options: parseOptionsJson(q.options_json),
+      correct_option_index: Number(q.correct_option_index),
+      explanation: q.explanation ? String(q.explanation) : null,
+    })),
+  };
+}
+
+export async function loadSessionByRoomCode(roomCode: string): Promise<LoadedSession | null> {
+  const normalized = roomCode.trim().toUpperCase();
+  const [rows] = await dbQuery<RowDataPacket[]>(
+    `SELECT s.id, s.quiz_id, q.teacher_id,
+            COALESCE(NULLIF(s.quiz_title_snapshot, ''), q.title) AS quiz_title,
+            s.total_time_minutes,
+            s.room_code, s.room_name, s.status, s.started_at, s.questions_snapshot_json, s.created_at
+     FROM sessions s
+     INNER JOIN quizzes q ON q.id = s.quiz_id
+     WHERE s.room_code = ?
+     LIMIT 1`,
+    [normalized]
+  );
+
+  if (rows.length === 0) return null;
+  const r = rows[0];
+
+  let questions = parseSnapshotQuestions(r.questions_snapshot_json);
+  let totalTimeMinutes =
+    r.total_time_minutes !== null && r.total_time_minutes !== undefined && Number(r.total_time_minutes) > 0
+      ? Number(r.total_time_minutes)
+      : null;
+
+  // Fallback only for legacy rows created before snapshot columns existed
+  if (questions.length === 0 && !r.questions_snapshot_json) {
+    const fallback = await loadQuizSnapshotData(Number(r.quiz_id));
+    if (fallback) {
+      questions = fallback.questions;
+      if (totalTimeMinutes === null) totalTimeMinutes = fallback.totalTimeMinutes;
+    }
+  }
+
+  return {
+    id: Number(r.id),
+    quiz_id: Number(r.quiz_id),
+    teacher_id: Number(r.teacher_id),
+    quiz_title: String(r.quiz_title),
+    total_time_minutes: totalTimeMinutes,
+    room_code: String(r.room_code),
+    room_name: r.room_name ? String(r.room_name) : null,
+    status: String(r.status) as SessionStatus,
+    started_at: r.started_at ? new Date(r.started_at) : null,
+    created_at: new Date(r.created_at),
+    questions,
+  };
+}
+
+function scheduleSessionEndTimer(
+  sessionId: number,
+  roomCode: string,
+  remainingMs: number
+): void {
+  clearSessionTimer(sessionId);
+  const delay = Math.max(50, remainingMs);
+  const timer = setTimeout(async () => {
+    sessionTimers.delete(sessionId);
+    try {
+      const [rows] = await dbQuery<RowDataPacket[]>(
+        `SELECT status FROM sessions WHERE id = ? LIMIT 1`,
+        [sessionId]
+      );
+      if (rows.length > 0 && String(rows[0].status) === 'active') {
+        await dbQuery(
+          `UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`,
+          [sessionId]
+        );
+        await broadcastRoomState(roomCode);
+      }
+    } catch (err) {
+      console.error(`Auto-close session timer failed for room ${roomCode}:`, err);
+    }
+  }, delay);
+
+  sessionTimers.set(sessionId, timer);
+}
+
+export async function reconcileSessionState(session: LoadedSession): Promise<LoadedSession> {
+  if (session.status !== 'active' || !session.started_at || !session.total_time_minutes) {
+    return session;
+  }
+
+  const limitWithGraceMs = session.total_time_minutes * 60_000 + SUBMISSION_GRACE_MS;
+  const elapsedMs = Date.now() - session.started_at.getTime();
+
+  if (elapsedMs >= limitWithGraceMs) {
+    await dbQuery(
+      `UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`,
+      [session.id]
+    );
+    clearSessionTimer(session.id);
+    return { ...session, status: 'finished' };
+  }
+
+  if (!sessionTimers.has(session.id)) {
+    scheduleSessionEndTimer(session.id, session.room_code, limitWithGraceMs - elapsedMs);
+  }
+
+  return session;
+}
+
+async function fetchSessionParticipants(sessionId: number, totalQuestions: number): Promise<{
+  rankings: LeaderboardEntry[];
+  hostParticipants: HostParticipantRow[];
+}> {
+  const [rows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id, student_name, roll_number, status, total_score, correct_count,
+            completion_time_ms, submitted_at, created_at
+     FROM participants
+     WHERE session_id = ?
+     ORDER BY
+       CASE WHEN status = 'submitted' THEN 0 ELSE 1 END ASC,
+       correct_count DESC,
+       total_score DESC,
+       COALESCE(completion_time_ms, 2147483647) ASC,
+       id ASC`,
+    [sessionId]
+  );
+
+  const rankings: LeaderboardEntry[] = [];
+  const hostParticipants: HostParticipantRow[] = [];
+
+  let rankCounter = 0;
+  for (const r of rows) {
+    const status = String(r.status) as ParticipantStatus;
+    const isSubmitted = status === 'submitted';
+    const rank = isSubmitted ? ++rankCounter : null;
+    const completionTimeMs =
+      r.completion_time_ms !== null && r.completion_time_ms !== undefined
+        ? Number(r.completion_time_ms)
+        : null;
+    const submittedAt = r.submitted_at ? new Date(r.submitted_at).toISOString() : null;
+
+    if (isSubmitted && rank !== null) {
+      rankings.push({
+        rank,
+        participant_id: Number(r.id),
+        student_name: String(r.student_name),
+        roll_number: String(r.roll_number),
+        status,
+        total_score: Number(r.total_score),
+        correct_count: Number(r.correct_count),
+        total_questions: totalQuestions,
+        completion_time_ms: completionTimeMs,
+        submitted_at: submittedAt,
+      });
+    }
+
+    hostParticipants.push({
+      id: Number(r.id),
+      student_name: String(r.student_name),
+      roll_number: String(r.roll_number),
+      status,
+      rank,
+      total_score: Number(r.total_score),
+      correct_count: Number(r.correct_count),
+      completion_time_ms: completionTimeMs,
+      submitted_at: submittedAt,
+      created_at: new Date(r.created_at).toISOString(),
+    });
+  }
+
+  return { rankings, hostParticipants };
+}
+
+export async function buildRoomStates(roomCode: string): Promise<{
+  publicState: RoomPublicState;
+  hostState: HostRoomState;
+} | null> {
+  const rawSession = await loadSessionByRoomCode(roomCode);
+  if (!rawSession) return null;
+
+  const session = await reconcileSessionState(rawSession);
+  const totalQuestions = session.questions.length;
+  const { rankings, hostParticipants } = await fetchSessionParticipants(
+    session.id,
+    totalQuestions
+  );
+
+  const participantCount = hostParticipants.length;
+  const submittedCount = rankings.length;
+  const inProgressCount = Math.max(0, participantCount - submittedCount);
+
+  const startedAtMs = session.started_at ? session.started_at.getTime() : null;
+  const endsAtMs =
+    startedAtMs && session.total_time_minutes
+      ? startedAtMs + session.total_time_minutes * 60_000
+      : null;
+
+  const isStarted = session.status === 'active' || session.status === 'finished';
+  const publicQuestions: PublicQuestion[] = isStarted
+    ? session.questions.map((q) => ({
+        id: q.id,
+        order_index: q.order_index,
+        question_text: q.question_text,
+        options: q.options,
+      }))
+    : [];
+
+  const answerKey =
+    session.status === 'finished'
+      ? session.questions.map((q) => ({
+          id: q.id,
+          correct_option_index: q.correct_option_index,
+          explanation: q.explanation ?? null,
+        }))
+      : [];
+
+  const publicState: RoomPublicState = {
+    sessionId: session.id,
+    roomCode: session.room_code,
+    quizTitle: session.quiz_title,
+    status: session.status,
+    totalTimeMinutes: session.total_time_minutes,
+    startedAtMs,
+    endsAtMs,
+    serverNowMs: Date.now(),
+    totalQuestions,
+    participantCount,
+    inProgressCount,
+    submittedCount,
+    questions: publicQuestions,
+    answerKey,
+    top5: rankings.slice(0, 5),
+    rankings,
+  };
+
+  const hostState: HostRoomState = {
+    ...publicState,
+    roomName: session.room_name,
+    participants: hostParticipants,
+  };
+
+  return { publicState, hostState };
+}
+
+export async function buildPersonalStudentState(
+  roomCode: string,
+  sessionToken: string
+): Promise<{
+  personalState: StudentPersonalState;
+  answerKey: Array<{ id: number; correct_option_index: number; explanation: string | null }>;
+} | null> {
+  const rawSession = await loadSessionByRoomCode(roomCode);
+  if (!rawSession) return null;
+
+  const session = await reconcileSessionState(rawSession);
+  const totalQuestions = session.questions.length;
+
+  const [pRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id, student_name, roll_number, session_token, status,
+            total_score, correct_count, completion_time_ms, submitted_at
+     FROM participants
+     WHERE session_id = ?
+     ORDER BY
+       CASE WHEN status = 'submitted' THEN 0 ELSE 1 END ASC,
+       correct_count DESC,
+       total_score DESC,
+       COALESCE(completion_time_ms, 2147483647) ASC,
+       id ASC`,
+    [session.id]
+  );
+
+  const meRow = pRows.find((r) => String(r.session_token) === sessionToken);
+  if (!meRow) return null;
+
+  const participantId = Number(meRow.id);
+  const status = String(meRow.status) as ParticipantStatus;
+  const submittedRows = pRows.filter((r) => String(r.status) === 'submitted');
+  const rankIdx = submittedRows.findIndex((r) => Number(r.id) === participantId);
+  const rank = rankIdx !== -1 ? rankIdx + 1 : null;
+
+  const [respRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT question_id, selected_option FROM responses WHERE participant_id = ? AND session_id = ?`,
+    [participantId, session.id]
+  );
+  const myAnswers: Record<number, number> = {};
+  for (const r of respRows) {
+    myAnswers[Number(r.question_id)] = Number(r.selected_option);
+  }
+
+  const revealAnswerKey = status === 'submitted' || session.status === 'finished';
+  const answerKey = revealAnswerKey
+    ? session.questions.map((q) => ({
+        id: q.id,
+        correct_option_index: q.correct_option_index,
+        explanation: q.explanation ?? null,
+      }))
+    : [];
+
+  return {
+    personalState: {
+      participantId,
+      studentName: String(meRow.student_name),
+      rollNumber: String(meRow.roll_number),
+      status,
+      totalScore: Number(meRow.total_score),
+      correctCount: Number(meRow.correct_count),
+      totalQuestions,
+      completionTimeMs:
+        meRow.completion_time_ms !== null && meRow.completion_time_ms !== undefined
+          ? Number(meRow.completion_time_ms)
+          : null,
+      submittedAt: meRow.submitted_at ? new Date(meRow.submitted_at).toISOString() : null,
+      rank,
+      totalSubmitted: submittedRows.length,
+      totalParticipants: pRows.length,
+      myAnswers,
+    },
+    answerKey,
+  };
+}
+
+export async function broadcastRoomState(roomCode: string): Promise<void> {
+  if (!ioInstance) return;
+  const states = await buildRoomStates(roomCode);
+  if (!states) return;
+
+  const normalized = states.publicState.roomCode;
+  ioInstance.to(`room:${normalized}`).emit('room:state', states.publicState);
+  ioInstance.to(`host:${normalized}`).emit('host:state', states.hostState);
+
+  const [pRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT session_token, id FROM participants WHERE session_id = ?`,
+    [states.publicState.sessionId]
+  );
+
+  await Promise.all(
+    pRows.map(async (p) => {
+      const built = await buildPersonalStudentState(normalized, String(p.session_token));
+      if (built) {
+        ioInstance!.to(`participant:${Number(p.id)}`).emit('student:personal', built);
+      }
+    })
+  );
+}
+
+export async function startQuizSession(
+  roomCode: string,
+  teacherId: number
+): Promise<HostRoomState> {
+  const session = await loadSessionByRoomCode(roomCode);
+  if (!session || session.teacher_id !== teacherId) {
+    throw new Error('Room not found or unauthorized');
+  }
+  if (session.questions.length === 0) {
+    throw new Error('This quiz has no questions');
+  }
+  if (session.status === 'finished') {
+    throw new Error('This session has already ended');
+  }
+  if (session.status === 'active') {
+    const current = await buildRoomStates(session.room_code);
+    return current!.hostState;
+  }
+
+  const startedAt = new Date();
+  await dbQuery(
+    `UPDATE sessions SET status = 'active', started_at = ? WHERE id = ?`,
+    [startedAt, session.id]
+  );
+
+  if (session.total_time_minutes && session.total_time_minutes > 0) {
+    scheduleSessionEndTimer(
+      session.id,
+      session.room_code,
+      session.total_time_minutes * 60_000 + SUBMISSION_GRACE_MS
+    );
+  }
+
+  await broadcastRoomState(session.room_code);
+  const states = await buildRoomStates(session.room_code);
+  return states!.hostState;
+}
+
+const ROOM_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+function generateRoomCode(): string {
+  const bytes = crypto.randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
+  }
+  return code;
+}
+
+export function normalizeRoomName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 120);
+}
+
+export async function createSessionForQuiz(params: {
+  quizId: number;
+  teacherId: number;
+  roomName?: string | null;
+}): Promise<{
+  id: number;
+  quizId: number;
+  roomCode: string;
+  roomName: string | null;
+  status: SessionStatus;
+  totalTimeMinutes: number | null;
+}> {
+  const { quizId, teacherId } = params;
+  const cleanRoomName = normalizeRoomName(params.roomName);
+
+  const [quizOwnerRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id FROM quizzes WHERE id = ? AND teacher_id = ? LIMIT 1`,
+    [quizId, teacherId]
+  );
+
+  if (quizOwnerRows.length === 0) {
+    const err = new Error('Quiz not found') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const snapshot = await loadQuizSnapshotData(quizId);
+  if (!snapshot || snapshot.questions.length === 0) {
+    const err = new Error('Add at least 1 question before hosting a live quiz') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const snapshotJson = JSON.stringify(snapshot.questions);
+
+  let insertedId = 0;
+  let roomCode = '';
+  for (let attempt = 0; attempt < 10; attempt++) {
+    roomCode = generateRoomCode();
+    try {
+      const [result] = await dbQuery<ResultSetHeader>(
+        `INSERT INTO sessions (quiz_id, room_code, room_name, status, total_time_minutes, quiz_title_snapshot, questions_snapshot_json)
+         VALUES (?, ?, ?, 'waiting', ?, ?, ?)`,
+        [
+          quizId,
+          roomCode,
+          cleanRoomName,
+          snapshot.totalTimeMinutes,
+          snapshot.title,
+          snapshotJson,
+        ]
+      );
+      insertedId = result.insertId;
+      break;
+    } catch (err: unknown) {
+      const mysqlErr = err as { code?: string };
+      if (mysqlErr?.code !== 'ER_DUP_ENTRY') {
+        throw err;
+      }
+    }
+  }
+
+  if (!insertedId) {
+    throw new Error('Failed to allocate a unique room code');
+  }
+
+  return {
+    id: insertedId,
+    quizId,
+    roomCode,
+    roomName: cleanRoomName,
+    status: 'waiting',
+    totalTimeMinutes: snapshot.totalTimeMinutes,
+  };
+}
+
+export async function renameSessionRoom(
+  roomCode: string,
+  teacherId: number,
+  roomName: string | null
+): Promise<HostRoomState> {
+  const session = await loadSessionByRoomCode(roomCode);
+  if (!session || session.teacher_id !== teacherId) {
+    const err = new Error('Live session not found') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const cleanRoomName = normalizeRoomName(roomName);
+  await dbQuery(`UPDATE sessions SET room_name = ? WHERE id = ?`, [cleanRoomName, session.id]);
+
+  const states = await buildRoomStates(session.room_code);
+  if (ioInstance && states) {
+    ioInstance.to(`host:${session.room_code}`).emit('host:state', states.hostState);
+  }
+  return states!.hostState;
+}
+
+export async function deleteSessionRoom(
+  roomCode: string,
+  teacherId: number
+): Promise<{ roomCode: string }> {
+  const session = await loadSessionByRoomCode(roomCode);
+  if (!session || session.teacher_id !== teacherId) {
+    const err = new Error('Live session not found') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
+
+  clearSessionTimer(session.id);
+
+  // Notify any connected students and host tabs before deleting from TiDB
+  if (ioInstance) {
+    ioInstance.to(`room:${session.room_code}`).emit('session:deleted', {
+      roomCode: session.room_code,
+      message: 'This quiz room has been closed and deleted by the host.',
+    });
+  }
+
+  await dbQuery(`DELETE FROM sessions WHERE id = ?`, [session.id]);
+  return { roomCode: session.room_code };
+}
+
+export async function finishQuizSession(
+  roomCode: string,
+  teacherId: number
+): Promise<HostRoomState> {
+  const session = await loadSessionByRoomCode(roomCode);
+  if (!session || session.teacher_id !== teacherId) {
+    throw new Error('Room not found or unauthorized');
+  }
+
+  clearSessionTimer(session.id);
+  await dbQuery(`UPDATE sessions SET status = 'finished' WHERE id = ?`, [session.id]);
+  await broadcastRoomState(session.room_code);
+
+  const states = await buildRoomStates(session.room_code);
+  return states!.hostState;
+}
+
+export async function submitStudentQuiz(params: {
+  roomCode: string;
+  sessionToken: string;
+  answers: Record<string, number>;
+}): Promise<{
+  personalState: StudentPersonalState;
+  answerKey: Array<{ id: number; correct_option_index: number; explanation: string | null }>;
+  roomState: RoomPublicState;
+}> {
+  const { roomCode, sessionToken, answers } = params;
+  const rawSession = await loadSessionByRoomCode(roomCode);
+  if (!rawSession) {
+    throw new Error('Room not found');
+  }
+
+  const session = await reconcileSessionState(rawSession);
+
+  // Check if student already submitted — return idempotently so double-clicks / auto-submit race never errors
+  const existingCheck = await buildPersonalStudentState(session.room_code, sessionToken);
+  if (!existingCheck) {
+    throw new Error('Invalid student session token');
+  }
+  if (existingCheck.personalState.status === 'submitted') {
+    const states = await buildRoomStates(session.room_code);
+    return {
+      personalState: existingCheck.personalState,
+      answerKey: existingCheck.answerKey,
+      roomState: states!.publicState,
+    };
+  }
+
+  if (session.status !== 'active' || !session.started_at) {
+    throw new Error('Quiz submissions are closed for this session');
+  }
+
+  const submittedAt = new Date();
+  if (session.total_time_minutes && session.total_time_minutes > 0) {
+    const deadlineMs =
+      session.started_at.getTime() + session.total_time_minutes * 60_000 + SUBMISSION_GRACE_MS;
+    if (submittedAt.getTime() > deadlineMs) {
+      await dbQuery(`UPDATE sessions SET status = 'finished' WHERE id = ? AND status = 'active'`, [
+        session.id,
+      ]);
+      clearSessionTimer(session.id);
+      await broadcastRoomState(session.room_code);
+      throw new Error('Time has expired — submissions are now closed');
+    }
+  }
+
+  // Grade strictly against the immutable session snapshot
+  let correctCount = 0;
+  const gradedResponses: Array<{
+    questionId: number;
+    selectedOption: number;
+    isCorrect: boolean;
+    pointsAwarded: number;
+  }> = [];
+
+  for (const q of session.questions) {
+    const rawChoice = answers[String(q.id)];
+    if (rawChoice === undefined || rawChoice === null) continue;
+    const selectedOption = Number(rawChoice);
+    if (!Number.isInteger(selectedOption) || selectedOption < 0 || selectedOption > 3) continue;
+
+    const isCorrect = selectedOption === q.correct_option_index;
+    if (isCorrect) correctCount += 1;
+
+    gradedResponses.push({
+      questionId: q.id,
+      selectedOption,
+      isCorrect,
+      pointsAwarded: isCorrect ? 1 : 0,
+    });
+  }
+
+  const totalScore = correctCount;
+
+  await withTransaction(async (conn) => {
+    const [pRows] = await conn.query<RowDataPacket[]>(
+      `SELECT id, status, created_at FROM participants WHERE session_id = ? AND session_token = ? LIMIT 1 FOR UPDATE`,
+      [session.id, sessionToken]
+    );
+    if (pRows.length === 0) {
+      throw new Error('Invalid student session token');
+    }
+    const pRow = pRows[0];
+    if (String(pRow.status) === 'submitted') {
+      return;
+    }
+
+    const participantId = Number(pRow.id);
+    const createdAtMs = new Date(pRow.created_at).getTime();
+    const effectiveStartMs = Math.max(session.started_at!.getTime(), createdAtMs);
+    const completionTimeMs = Math.max(1, submittedAt.getTime() - effectiveStartMs);
+
+    for (const item of gradedResponses) {
+      await conn.query<ResultSetHeader>(
+        `INSERT INTO responses (session_id, participant_id, question_id, selected_option, is_correct, points_awarded, answered_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           selected_option = VALUES(selected_option),
+           is_correct = VALUES(is_correct),
+           points_awarded = VALUES(points_awarded),
+           answered_at = VALUES(answered_at)`,
+        [
+          session.id,
+          participantId,
+          item.questionId,
+          item.selectedOption,
+          item.isCorrect ? 1 : 0,
+          item.pointsAwarded,
+          submittedAt,
+        ]
+      );
+    }
+
+    await conn.query(
+      `UPDATE participants
+       SET status = 'submitted',
+           total_score = ?,
+           correct_count = ?,
+           completion_time_ms = ?,
+           submitted_at = ?
+       WHERE id = ?`,
+      [totalScore, correctCount, completionTimeMs, submittedAt, participantId]
+    );
+  });
+
+  await broadcastRoomState(session.room_code);
+  const [finalPersonal, finalStates] = await Promise.all([
+    buildPersonalStudentState(session.room_code, sessionToken),
+    buildRoomStates(session.room_code),
+  ]);
+
+  return {
+    personalState: finalPersonal!.personalState,
+    answerKey: finalPersonal!.answerKey,
+    roomState: finalStates!.publicState,
+  };
+}
