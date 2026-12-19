@@ -164,6 +164,9 @@ export async function initDatabase(): Promise<void> {
       teacher_id INT NOT NULL,
       title VARCHAR(255) NOT NULL,
       total_time_minutes INT NULL DEFAULT NULL,
+      shuffle_questions BOOLEAN NOT NULL DEFAULT FALSE,
+      show_rules BOOLEAN NOT NULL DEFAULT FALSE,
+      rules_text TEXT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_quizzes_teacher (teacher_id),
       CONSTRAINT fk_quizzes_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
@@ -187,6 +190,8 @@ export async function initDatabase(): Promise<void> {
       status ENUM('waiting', 'active', 'finished') NOT NULL DEFAULT 'waiting',
       started_at DATETIME(3) NULL,
       total_time_minutes INT NULL DEFAULT NULL,
+      shuffle_questions_snapshot BOOLEAN NOT NULL DEFAULT FALSE,
+      rules_snapshot TEXT NULL,
       quiz_title_snapshot VARCHAR(255) NOT NULL DEFAULT '',
       questions_snapshot_json LONGTEXT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -235,6 +240,15 @@ export async function initDatabase(): Promise<void> {
   if (!(await getColumnInfo('quizzes', 'total_time_minutes'))) {
     await dbQuery(`ALTER TABLE quizzes ADD COLUMN total_time_minutes INT NULL DEFAULT NULL`);
   }
+  if (!(await getColumnInfo('quizzes', 'shuffle_questions'))) {
+    await dbQuery(`ALTER TABLE quizzes ADD COLUMN shuffle_questions BOOLEAN NOT NULL DEFAULT FALSE`);
+  }
+  if (!(await getColumnInfo('quizzes', 'show_rules'))) {
+    await dbQuery(`ALTER TABLE quizzes ADD COLUMN show_rules BOOLEAN NOT NULL DEFAULT FALSE`);
+  }
+  if (!(await getColumnInfo('quizzes', 'rules_text'))) {
+    await dbQuery(`ALTER TABLE quizzes ADD COLUMN rules_text TEXT NULL`);
+  }
 
   if (!(await getColumnInfo('questions', 'explanation'))) {
     await dbQuery(`ALTER TABLE questions ADD COLUMN explanation TEXT NULL`);
@@ -257,6 +271,14 @@ export async function initDatabase(): Promise<void> {
   }
   if (!(await getColumnInfo('sessions', 'room_name'))) {
     await dbQuery(`ALTER TABLE sessions ADD COLUMN room_name VARCHAR(120) NULL`);
+  }
+  if (!(await getColumnInfo('sessions', 'shuffle_questions_snapshot'))) {
+    await dbQuery(
+      `ALTER TABLE sessions ADD COLUMN shuffle_questions_snapshot BOOLEAN NOT NULL DEFAULT FALSE`
+    );
+  }
+  if (!(await getColumnInfo('sessions', 'rules_snapshot'))) {
+    await dbQuery(`ALTER TABLE sessions ADD COLUMN rules_snapshot TEXT NULL`);
   }
 
   const sessionStatusCol = await getColumnInfo('sessions', 'status');

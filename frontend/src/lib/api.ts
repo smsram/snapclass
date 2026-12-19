@@ -12,20 +12,44 @@ export class ApiError extends Error {
 
 export async function apiFetch<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...restOptions } = options;
   const url = `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
-  const headers = new Headers(options.headers);
+  const headers = new Headers(restOptions.headers);
 
-  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (
+    restOptions.body &&
+    !(restOptions.body instanceof FormData) &&
+    !headers.has('Content-Type')
+  ) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let controller: AbortController | null = null;
+  let signal: AbortSignal | undefined = externalSignal ?? undefined;
+
+  if (timeoutMs && timeoutMs > 0) {
+    controller = new AbortController();
+    signal = controller.signal;
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', () => controller?.abort(), { once: true });
+    }
+    timeoutId = setTimeout(() => controller?.abort(), timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...restOptions,
+      headers,
+      signal,
+      credentials: 'include',
+    });
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
 
   const text = await response.text();
   let data: unknown = null;

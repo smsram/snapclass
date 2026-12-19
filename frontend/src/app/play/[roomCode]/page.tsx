@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { Socket } from 'socket.io-client';
@@ -11,7 +11,9 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  ListChecks,
   Send,
+  Shuffle,
   Trophy,
   Users,
   WifiOff,
@@ -20,6 +22,7 @@ import {
 import { CountdownBar } from '@/components/CountdownBar';
 import { apiFetch, ApiError } from '@/lib/api';
 import { formatDurationMs, formatTimeLimitLabel } from '@/lib/format';
+import { parseRulesLines } from '@/lib/rules';
 import { createSnapSocket } from '@/lib/socket';
 import {
   clearRoomCache,
@@ -89,11 +92,24 @@ export default function StudentPlayPage() {
   const socketRef = useRef<Socket | null>(null);
   const draftAnswersRef = useRef<Record<number, number>>({});
   const draftDirtyRef = useRef(false);
+  const submittingRef = useRef(false);
+  const personalStatusRef = useRef<ParticipantStatus | undefined>(undefined);
+  const participantIdRef = useRef<number | null>(null);
   const jitterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finalizeFetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     draftAnswersRef.current = draftAnswers;
   }, [draftAnswers]);
+
+  useEffect(() => {
+    personalStatusRef.current = personalState?.status;
+    participantIdRef.current = personalState?.participantId ?? null;
+    if (isDoneStatus(personalState?.status) && submittingRef.current) {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }, [personalState?.status, personalState?.participantId]);
 
   // Monitor browser online/offline state
   useEffect(() => {
@@ -127,6 +143,7 @@ export default function StudentPlayPage() {
   useEffect(() => {
     return () => {
       if (jitterTimerRef.current) clearTimeout(jitterTimerRef.current);
+      if (finalizeFetchTimerRef.current) clearTimeout(finalizeFetchTimerRef.current);
     };
   }, []);
 
@@ -338,8 +355,8 @@ export default function StudentPlayPage() {
   }, [roomCode, sessionToken, isOnline, roomState?.status, personalState?.status]);
 
   const submitAllAnswers = useCallback(async () => {
-    if (!sessionToken || submitting) return;
-    if (isDoneStatus(personalState?.status)) return;
+    if (!sessionToken || submittingRef.current) return;
+    if (isDoneStatus(personalStatusRef.current)) return;
 
     const payloadAnswers: Record<string, number> = {};
     for (const [qId, opt] of Object.entries(draftAnswersRef.current)) {
@@ -355,6 +372,7 @@ export default function StudentPlayPage() {
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitError('');
     setConfirmSubmitOpen(false);
@@ -365,44 +383,73 @@ export default function StudentPlayPage() {
         personalState: StudentPersonalState;
         answerKey: AnswerKeyEntry[];
         roomState: RoomPublicState;
-      };
+      } | null = null;
 
+      // Primary path: Socket.IO with explicit 8s ACK timeout so it can never hang forever
       if (socket && socket.connected) {
-        res = await new Promise((resolve, reject) => {
-          socket.emit(
-            'student:submit_quiz',
-            {
-              roomCode,
-              sessionToken,
-              answers: payloadAnswers,
-            },
-            (ack: {
-              ok?: boolean;
-              personalState?: StudentPersonalState;
-              answerKey?: AnswerKeyEntry[];
-              roomState?: RoomPublicState;
-              error?: string;
-            }) => {
-              if (ack?.ok && ack.personalState && ack.roomState) {
-                resolve({
-                  personalState: ack.personalState,
-                  answerKey: ack.answerKey || [],
-                  roomState: ack.roomState,
-                });
-              } else {
-                reject(new Error(ack?.error || 'Could not submit quiz'));
+        try {
+          res = await new Promise((resolve, reject) => {
+            socket.timeout(8000).emit(
+              'student:submit_quiz',
+              {
+                roomCode,
+                sessionToken,
+                answers: payloadAnswers,
+              },
+              (
+                timeoutErr: Error | null,
+                ack?: {
+                  ok?: boolean;
+                  personalState?: StudentPersonalState;
+                  answerKey?: AnswerKeyEntry[];
+                  roomState?: RoomPublicState;
+                  error?: string;
+                }
+              ) => {
+                if (timeoutErr) {
+                  reject(new Error('SOCKET_TIMEOUT'));
+                  return;
+                }
+                if (ack?.ok && ack.personalState && ack.roomState) {
+                  resolve({
+                    personalState: ack.personalState,
+                    answerKey: ack.answerKey || [],
+                    roomState: ack.roomState,
+                  });
+                } else {
+                  reject(new Error(ack?.error || 'Could not submit quiz'));
+                }
               }
-            }
-          );
-        });
-      } else {
-        res = await apiFetch(`/api/sessions/${encodeURIComponent(roomCode)}/submit`, {
+            );
+          });
+        } catch (socketErr) {
+          // If server returned a clear business error (not a timeout/transport error), surface it directly
+          const msg = socketErr instanceof Error ? socketErr.message : '';
+          if (msg && msg !== 'SOCKET_TIMEOUT' && !msg.includes('timeout')) {
+            throw new ApiError(msg, 400);
+          }
+          // Otherwise seamlessly fall back to HTTP POST below
+        }
+      }
+
+      // Fallback / direct HTTP submit with 15s AbortController timeout
+      if (!res) {
+        res = await apiFetch<{
+          personalState: StudentPersonalState;
+          answerKey: AnswerKeyEntry[];
+          roomState: RoomPublicState;
+        }>(`/api/sessions/${encodeURIComponent(roomCode)}/submit`, {
           method: 'POST',
+          timeoutMs: 15000,
           body: JSON.stringify({
             sessionToken,
             answers: payloadAnswers,
           }),
         });
+      }
+
+      if (!res) {
+        throw new Error('Submission failed');
       }
 
       setPersonalState(res.personalState);
@@ -428,20 +475,22 @@ export default function StudentPlayPage() {
         clearRoomCache(roomCode);
         setRoomDeleted(true);
       } else if (!(err instanceof ApiError)) {
-        // Network error during submit — queue for automatic flush upon reconnect
+        // Network error / abort during submit — queue for automatic flush upon reconnect
         setPendingSubmit(true);
         setCachedItem(pendingSubmitKey, true, TTL_IN_PROGRESS_MS);
+        setSubmitError(
+          'Submission is taking longer than expected — saved locally and will retry automatically.'
+        );
       } else {
         setSubmitError(err.message);
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }, [
     roomCode,
     sessionToken,
-    submitting,
-    personalState?.status,
     answersStorageKey,
     pendingSubmitKey,
     activeCacheKey,
@@ -491,6 +540,56 @@ export default function StudentPlayPage() {
       setRoomState(nextRoomState);
       if (nextRoomState.answerKey?.length) {
         setAnswerKey(nextRoomState.answerKey);
+      }
+
+      // Sync live rank/totalSubmitted from roomState.rankings (avoids N+1 server personal broadcasts)
+      const myId = participantIdRef.current;
+      if (myId !== null && isDoneStatus(personalStatusRef.current)) {
+        const myEntry = nextRoomState.rankings.find((r) => r.participant_id === myId);
+        if (myEntry) {
+          setPersonalState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  rank: myEntry.rank,
+                  totalSubmitted: nextRoomState.submittedCount,
+                  totalParticipants: nextRoomState.participantCount,
+                }
+              : prev
+          );
+        }
+      }
+
+      // If the session just ended while this student was still in_progress, fetch finalized auto_submitted state
+      if (
+        nextRoomState.status === 'finished' &&
+        !isDoneStatus(personalStatusRef.current) &&
+        !finalizeFetchTimerRef.current
+      ) {
+        const jitterMs = Math.floor(Math.random() * 600);
+        finalizeFetchTimerRef.current = setTimeout(() => {
+          finalizeFetchTimerRef.current = null;
+          apiFetch<{
+            roomState: RoomPublicState;
+            personalState: StudentPersonalState;
+            answerKey: AnswerKeyEntry[];
+          }>(`/api/sessions/${encodeURIComponent(roomCode)}/rejoin`, {
+            method: 'POST',
+            timeoutMs: 12000,
+            body: JSON.stringify({ sessionToken }),
+          })
+            .then((rejoined) => {
+              setRoomState(rejoined.roomState);
+              setPersonalState(rejoined.personalState);
+              if (rejoined.answerKey?.length) setAnswerKey(rejoined.answerKey);
+              setPendingSubmit(false);
+              removeCachedItem(pendingSubmitKey);
+              removeCachedItem(answersStorageKey);
+            })
+            .catch(() => {
+              // ignore transient error; next reconnect or reload will restore
+            });
+        }, jitterMs);
       }
     });
 
@@ -631,7 +730,32 @@ export default function StudentPlayPage() {
     }, jitterMs);
   }
 
-  const questions = roomState?.questions || [];
+  const questions = useMemo(() => {
+    const raw = roomState?.questions || [];
+    const order = personalState?.questionOrder;
+    if (!order || order.length === 0 || raw.length === 0) {
+      return raw;
+    }
+    const byId = new Map(raw.map((q) => [q.id, q]));
+    const ordered: typeof raw = [];
+    for (const id of order) {
+      const found = byId.get(id);
+      if (found) {
+        ordered.push(found);
+        byId.delete(id);
+      }
+    }
+    for (const remaining of byId.values()) {
+      ordered.push(remaining);
+    }
+    return ordered;
+  }, [roomState?.questions, personalState?.questionOrder]);
+
+  const rulesLines = useMemo(
+    () => parseRulesLines(roomState?.rulesText),
+    [roomState?.rulesText]
+  );
+
   const totalQuestions = roomState?.totalQuestions || questions.length;
   const answeredCount = questions.filter((q) => draftAnswers[q.id] !== undefined).length;
   const activeQuestion = questions[currentIdx] || questions[0] || null;
@@ -877,11 +1001,39 @@ export default function StudentPlayPage() {
               </p>
             </div>
 
-            <div className="mt-4 flex items-center justify-center gap-4 text-xs font-semibold text-ink-secondary">
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-xs font-semibold text-ink-secondary">
               <span>{roomState.totalQuestions} questions</span>
               <span>·</span>
               <span>{formatTimeLimitLabel(roomState.totalTimeMinutes)}</span>
+              {roomState.shuffleQuestions && (
+                <>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-1 text-brand">
+                    <Shuffle className="h-3.5 w-3.5" />
+                    Shuffled order
+                  </span>
+                </>
+              )}
             </div>
+
+            {rulesLines.length > 0 && (
+              <div className="mt-5 rounded-control border border-hairline bg-canvas p-4 text-left">
+                <div className="mb-2.5 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-ink">
+                  <ListChecks className="h-4 w-4 text-brand" />
+                  <span>Test Rules</span>
+                </div>
+                <ul className="space-y-2 text-xs leading-relaxed text-ink-secondary">
+                  {rulesLines.map((rule, idx) => (
+                    <li key={idx} className="flex items-start gap-2">
+                      <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-brand-tint font-mono text-[10px] font-bold text-brand">
+                        {idx + 1}
+                      </span>
+                      <span>{rule}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="mt-4 flex items-center justify-center gap-2 text-sm font-medium text-ink-secondary">
               <Users className="h-4 w-4 text-brand-cyan" />
@@ -981,6 +1133,15 @@ export default function StudentPlayPage() {
                   );
                 })}
               </div>
+
+              {submitError && (
+                <div
+                  role="alert"
+                  className="mt-3 rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700"
+                >
+                  {submitError}
+                </div>
+              )}
             </div>
 
             {/* Active Question Card */}
@@ -1023,15 +1184,6 @@ export default function StudentPlayPage() {
                 })}
               </div>
             </div>
-
-            {submitError && (
-              <div
-                role="alert"
-                className="rounded-control border border-red-200 bg-red-50 px-4 py-3 text-sm font-medium text-red-700"
-              >
-                {submitError}
-              </div>
-            )}
 
             {/* Bottom Navigation: Previous (left) & Next / Review & Submit (right) */}
             <div className="flex items-center justify-between gap-3">

@@ -67,6 +67,9 @@ export default function EditQuizPage() {
       quizId={quiz.id}
       initialTitle={quiz.title}
       initialTotalTimeMinutes={quiz.total_time_minutes}
+      initialShuffleQuestions={quiz.shuffle_questions}
+      initialShowRules={quiz.show_rules}
+      initialRulesText={quiz.rules_text}
       initialQuestions={quiz.questions}
       teacher={teacher}
     />

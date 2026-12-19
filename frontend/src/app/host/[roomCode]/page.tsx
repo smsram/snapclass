@@ -15,10 +15,12 @@ import {
   Copy,
   Download,
   Flag,
+  ListChecks,
   Pencil,
   Play,
   QrCode,
   Share2,
+  Shuffle,
   Trash2,
   Trophy,
   Users,
@@ -588,6 +590,18 @@ export default function HostRoomPage() {
                         <Clock className="h-3.5 w-3.5" />
                         {formatTimeLimitLabel(hostState.totalTimeMinutes)}
                       </span>
+                      {hostState.shuffleQuestions && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-ink-secondary">
+                          <Shuffle className="h-3.5 w-3.5 text-brand" />
+                          Shuffled Order
+                        </span>
+                      )}
+                      {hostState.rulesText && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-ink-secondary">
+                          <ListChecks className="h-3.5 w-3.5 text-brand" />
+                          Rules Shown
+                        </span>
+                      )}
                     </div>
                     <h2 className="mt-2.5 text-2xl font-bold text-ink sm:text-3xl">
                       {hostState.participantCount}{' '}

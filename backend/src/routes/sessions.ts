@@ -9,7 +9,6 @@ import {
   signHostSocketToken,
 } from '../middleware/auth';
 import {
-  broadcastRoomState,
   buildPersonalStudentState,
   buildRoomStates,
   createSessionForQuiz,
@@ -22,6 +21,7 @@ import {
   reconcileSessionState,
   renameSessionRoom,
   saveParticipantDraftAnswers,
+  scheduleBroadcastRoomState,
   startQuizSession,
   submitStudentQuiz,
 } from '../services/roomEngine';
@@ -273,7 +273,7 @@ router.post('/:roomCode/join', async (req: Request, res: Response) => {
       throw err;
     }
 
-    await broadcastRoomState(session.room_code);
+    scheduleBroadcastRoomState(session.room_code, 60);
 
     const states = await buildRoomStates(session.room_code);
     const built = await buildPersonalStudentState(session.room_code, sessionToken);

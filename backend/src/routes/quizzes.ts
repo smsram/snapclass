@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { z } from 'zod';
 import { dbQuery, withTransaction } from '../db/pool';
+import { normalizeRulesText } from '../constants/rules';
 import { AuthenticatedRequest, requireTeacherAuth, signHostSocketToken } from '../middleware/auth';
 import { createSessionForQuiz } from '../services/roomEngine';
 
@@ -26,6 +27,9 @@ const quizPayloadSchema = z.object({
     .max(300, 'Maximum quiz duration is 300 minutes')
     .nullable()
     .optional(),
+  shuffle_questions: z.boolean().optional().default(false),
+  show_rules: z.boolean().optional().default(false),
+  rules_text: z.string().max(4000).optional().nullable(),
   questions: z
     .array(questionSchema)
     .min(1, 'Quiz must contain at least 1 question')
@@ -63,12 +67,12 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
     const teacherId = req.teacher!.teacherId;
 
     const [quizRows] = await dbQuery<RowDataPacket[]>(
-      `SELECT q.id, q.title, q.total_time_minutes, q.created_at,
+      `SELECT q.id, q.title, q.total_time_minutes, q.shuffle_questions, q.show_rules, q.rules_text, q.created_at,
               COUNT(DISTINCT qs.id) AS question_count
        FROM quizzes q
        LEFT JOIN questions qs ON qs.quiz_id = q.id
        WHERE q.teacher_id = ?
-       GROUP BY q.id, q.title, q.total_time_minutes, q.created_at
+       GROUP BY q.id, q.title, q.total_time_minutes, q.shuffle_questions, q.show_rules, q.rules_text, q.created_at
        ORDER BY q.created_at DESC`,
       [teacherId]
     );
@@ -120,6 +124,9 @@ router.get('/', async (req: AuthenticatedRequest, res: Response) => {
       id: Number(row.id),
       title: String(row.title),
       total_time_minutes: normalizeTimeMinutes(row.total_time_minutes),
+      shuffle_questions: Boolean(row.shuffle_questions),
+      show_rules: Boolean(row.show_rules),
+      rules_text: row.rules_text ? String(row.rules_text) : null,
       created_at: row.created_at,
       question_count: Number(row.question_count),
       sessions: sessionsByQuiz.get(Number(row.id)) || [],
@@ -141,7 +148,8 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
     }
 
     const [quizRows] = await dbQuery<RowDataPacket[]>(
-      'SELECT id, teacher_id, title, total_time_minutes, created_at FROM quizzes WHERE id = ? AND teacher_id = ? LIMIT 1',
+      `SELECT id, teacher_id, title, total_time_minutes, shuffle_questions, show_rules, rules_text, created_at
+       FROM quizzes WHERE id = ? AND teacher_id = ? LIMIT 1`,
       [quizId, req.teacher!.teacherId]
     );
 
@@ -162,6 +170,9 @@ router.get('/:id', async (req: AuthenticatedRequest, res: Response) => {
       id: Number(quizRows[0].id),
       title: String(quizRows[0].title),
       total_time_minutes: normalizeTimeMinutes(quizRows[0].total_time_minutes),
+      shuffle_questions: Boolean(quizRows[0].shuffle_questions),
+      show_rules: Boolean(quizRows[0].show_rules),
+      rules_text: quizRows[0].rules_text ? String(quizRows[0].rules_text) : null,
       created_at: quizRows[0].created_at,
       questions: questionRows.map((q) => ({
         id: Number(q.id),
@@ -188,28 +199,38 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   const totalTimeMinutes = normalizeTimeMinutes(parsed.data.total_time_minutes);
+  const shuffleQuestions = Boolean(parsed.data.shuffle_questions);
+  const showRules = Boolean(parsed.data.show_rules);
+  const rulesText = normalizeRulesText(showRules, parsed.data.rules_text);
 
   try {
     const quizId = await withTransaction(async (conn) => {
       const [quizResult] = await conn.query<ResultSetHeader>(
-        'INSERT INTO quizzes (teacher_id, title, total_time_minutes) VALUES (?, ?, ?)',
-        [req.teacher!.teacherId, parsed.data.title, totalTimeMinutes]
+        'INSERT INTO quizzes (teacher_id, title, total_time_minutes, shuffle_questions, show_rules, rules_text) VALUES (?, ?, ?, ?, ?, ?)',
+        [
+          req.teacher!.teacherId,
+          parsed.data.title,
+          totalTimeMinutes,
+          shuffleQuestions ? 1 : 0,
+          showRules ? 1 : 0,
+          rulesText,
+        ]
       );
       const id = quizResult.insertId;
 
-      for (let i = 0; i < parsed.data.questions.length; i++) {
-        const q = parsed.data.questions[i];
+      if (parsed.data.questions.length > 0) {
+        const values = parsed.data.questions.map((q, i) => [
+          id,
+          i,
+          q.question_text,
+          JSON.stringify(q.options),
+          q.correct_option_index,
+          q.explanation || null,
+        ]);
         await conn.query(
           `INSERT INTO questions (quiz_id, order_index, question_text, options_json, correct_option_index, explanation)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            id,
-            i,
-            q.question_text,
-            JSON.stringify(q.options),
-            q.correct_option_index,
-            q.explanation || null,
-          ]
+           VALUES ?`,
+          [values]
         );
       }
 
@@ -221,6 +242,9 @@ router.post('/', async (req: AuthenticatedRequest, res: Response) => {
         id: quizId,
         title: parsed.data.title,
         total_time_minutes: totalTimeMinutes,
+        shuffle_questions: shuffleQuestions,
+        show_rules: showRules,
+        rules_text: rulesText,
         question_count: parsed.data.questions.length,
       },
     });
@@ -244,6 +268,9 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
   }
 
   const totalTimeMinutes = normalizeTimeMinutes(parsed.data.total_time_minutes);
+  const shuffleQuestions = Boolean(parsed.data.shuffle_questions);
+  const showRules = Boolean(parsed.data.show_rules);
+  const rulesText = normalizeRulesText(showRules, parsed.data.rules_text);
 
   try {
     const found = await withTransaction(async (conn) => {
@@ -255,28 +282,34 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
         return false;
       }
 
-      await conn.query('UPDATE quizzes SET title = ?, total_time_minutes = ? WHERE id = ?', [
-        parsed.data.title,
-        totalTimeMinutes,
-        quizId,
-      ]);
+      await conn.query(
+        'UPDATE quizzes SET title = ?, total_time_minutes = ?, shuffle_questions = ?, show_rules = ?, rules_text = ? WHERE id = ?',
+        [
+          parsed.data.title,
+          totalTimeMinutes,
+          shuffleQuestions ? 1 : 0,
+          showRules ? 1 : 0,
+          rulesText,
+          quizId,
+        ]
+      );
 
       // Replace master questions cleanly; live/past sessions read from immutable session snapshots
       await conn.query('DELETE FROM questions WHERE quiz_id = ?', [quizId]);
 
-      for (let i = 0; i < parsed.data.questions.length; i++) {
-        const q = parsed.data.questions[i];
+      if (parsed.data.questions.length > 0) {
+        const values = parsed.data.questions.map((q, i) => [
+          quizId,
+          i,
+          q.question_text,
+          JSON.stringify(q.options),
+          q.correct_option_index,
+          q.explanation || null,
+        ]);
         await conn.query(
           `INSERT INTO questions (quiz_id, order_index, question_text, options_json, correct_option_index, explanation)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            quizId,
-            i,
-            q.question_text,
-            JSON.stringify(q.options),
-            q.correct_option_index,
-            q.explanation || null,
-          ]
+           VALUES ?`,
+          [values]
         );
       }
 
@@ -293,6 +326,9 @@ router.put('/:id', async (req: AuthenticatedRequest, res: Response) => {
         id: quizId,
         title: parsed.data.title,
         total_time_minutes: totalTimeMinutes,
+        shuffle_questions: shuffleQuestions,
+        show_rules: showRules,
+        rules_text: rulesText,
         question_count: parsed.data.questions.length,
       },
     });

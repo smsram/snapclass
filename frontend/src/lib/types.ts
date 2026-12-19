@@ -23,6 +23,9 @@ export interface QuizSummary {
   id: number;
   title: string;
   total_time_minutes: number | null;
+  shuffle_questions: boolean;
+  show_rules: boolean;
+  rules_text: string | null;
   created_at: string;
   question_count: number;
   sessions: QuizSessionSummary[];
@@ -40,6 +43,9 @@ export interface QuizDetail {
   id: number;
   title: string;
   total_time_minutes: number | null;
+  shuffle_questions: boolean;
+  show_rules: boolean;
+  rules_text: string | null;
   created_at: string;
   questions: QuestionDraft[];
 }
@@ -89,6 +95,8 @@ export interface RoomPublicState {
   quizTitle: string;
   status: SessionStatus;
   totalTimeMinutes: number | null;
+  shuffleQuestions: boolean;
+  rulesText: string | null;
   startedAtMs: number | null;
   endsAtMs: number | null;
   serverNowMs: number;
@@ -121,6 +129,7 @@ export interface StudentPersonalState {
   totalSubmitted: number;
   totalParticipants: number;
   myAnswers: Record<number, number>;
+  questionOrder?: number[];
 }
 
 export interface SessionAnalyticsResponse {

@@ -74,11 +74,6 @@ const io = new SocketIOServer(server, {
   },
 });
 
-// Discard initial HTTP upgrade request references to keep per-socket RAM minimal under high concurrency
-io.engine.on('connection', (rawSocket) => {
-  (rawSocket as unknown as { request: unknown }).request = null;
-});
-
 registerSocketHandlers(io);
 
 async function bootstrap() {

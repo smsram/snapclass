@@ -14,6 +14,9 @@ export interface Quiz {
   teacher_id: number;
   title: string;
   total_time_minutes: number | null;
+  shuffle_questions: boolean;
+  show_rules: boolean;
+  rules_text: string | null;
   created_at: Date;
 }
 
@@ -41,6 +44,8 @@ export interface SessionRecord {
   status: SessionStatus;
   started_at: Date | null;
   total_time_minutes: number | null;
+  shuffle_questions_snapshot: boolean;
+  rules_snapshot: string | null;
   quiz_title_snapshot: string;
   questions_snapshot_json: string | null;
   created_at: Date;

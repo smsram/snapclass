@@ -42,6 +42,11 @@ export function registerSocketHandlers(io: SocketIOServer): void {
   setSocketServer(io);
 
   io.on('connection', (socket) => {
+    // Drop the raw HTTP upgrade request reference once socket.handshake has been built to keep per-socket RAM minimal
+    if (socket.conn && 'request' in socket.conn) {
+      (socket.conn as unknown as { request: unknown }).request = null;
+    }
+
     socket.on(
       'room:join_host',
       async (payload: { roomCode?: string }, ack?: (res: unknown) => void) => {

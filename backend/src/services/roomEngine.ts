@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { Server as SocketIOServer } from 'socket.io';
 import { dbQuery, withTransaction } from '../db/pool';
+import { normalizeRulesText } from '../constants/rules';
 import { parseOptionsJson } from '../routes/quizzes';
 import {
   LeaderboardEntry,
@@ -78,12 +79,49 @@ function gradeAnswersAgainstSnapshot(
   return { correctCount, gradedResponses };
 }
 
+export function computeParticipantQuestionOrder(
+  sessionId: number,
+  participantId: number,
+  questions: QuestionSnapshot[],
+  shuffleEnabled: boolean
+): number[] {
+  const ids = questions.map((q) => q.id);
+  if (!shuffleEnabled || ids.length <= 1) {
+    return ids;
+  }
+
+  // Deterministic seeded Fisher-Yates shuffle per (sessionId, participantId)
+  // Gives each student a unique order while staying stable across page refreshes/rejoins.
+  const digest = crypto
+    .createHash('sha256')
+    .update(`snapclass-order:${sessionId}:${participantId}`)
+    .digest();
+  let state = digest.readUInt32LE(0) || 1;
+  const nextRand = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  for (let i = ids.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    const temp = ids[i];
+    ids[i] = ids[j];
+    ids[j] = temp;
+  }
+
+  return ids;
+}
+
 interface LoadedSession {
   id: number;
   quiz_id: number;
   teacher_id: number;
   quiz_title: string;
   total_time_minutes: number | null;
+  shuffle_questions: boolean;
+  rules_text: string | null;
   room_code: string;
   room_name: string | null;
   status: SessionStatus;
@@ -98,6 +136,8 @@ export interface RoomPublicState {
   quizTitle: string;
   status: SessionStatus;
   totalTimeMinutes: number | null;
+  shuffleQuestions: boolean;
+  rulesText: string | null;
   startedAtMs: number | null;
   endsAtMs: number | null;
   serverNowMs: number;
@@ -147,9 +187,29 @@ export interface StudentPersonalState {
   totalSubmitted: number;
   totalParticipants: number;
   myAnswers: Record<number, number>;
+  questionOrder: number[];
 }
 
 const sessionTimers = new Map<number, NodeJS.Timeout>();
+const broadcastTimers = new Map<string, NodeJS.Timeout>();
+const broadcastInFlight = new Set<string>();
+const broadcastPending = new Set<string>();
+// Lightweight immutable snapshot cache per roomCode (capped/cleared on delete) to eliminate repeated LONGTEXT fetches from TiDB
+const snapshotMetaCache = new Map<
+  string,
+  {
+    id: number;
+    quiz_id: number;
+    teacher_id: number;
+    quiz_title: string;
+    total_time_minutes: number | null;
+    shuffle_questions: boolean;
+    rules_text: string | null;
+    room_code: string;
+    questions: QuestionSnapshot[];
+    created_at: Date;
+  }
+>();
 let ioInstance: SocketIOServer | null = null;
 
 export function setSocketServer(io: SocketIOServer): void {
@@ -192,10 +252,14 @@ export function parseSnapshotQuestions(raw: unknown): QuestionSnapshot[] {
 export async function loadQuizSnapshotData(quizId: number): Promise<{
   title: string;
   totalTimeMinutes: number | null;
+  shuffleQuestions: boolean;
+  showRules: boolean;
+  rulesText: string | null;
   questions: QuestionSnapshot[];
 } | null> {
   const [quizRows] = await dbQuery<RowDataPacket[]>(
-    `SELECT id, title, total_time_minutes FROM quizzes WHERE id = ? LIMIT 1`,
+    `SELECT id, title, total_time_minutes, shuffle_questions, show_rules, rules_text
+     FROM quizzes WHERE id = ? LIMIT 1`,
     [quizId]
   );
   if (quizRows.length === 0) return null;
@@ -214,9 +278,18 @@ export async function loadQuizSnapshotData(quizId: number): Promise<{
       ? Number(rawMinutes)
       : null;
 
+  const shuffleQuestions = Boolean(quizRows[0].shuffle_questions);
+  const showRules = Boolean(quizRows[0].show_rules);
+  const rulesText = showRules
+    ? normalizeRulesText(true, quizRows[0].rules_text ? String(quizRows[0].rules_text) : null)
+    : null;
+
   return {
     title: String(quizRows[0].title),
     totalTimeMinutes,
+    shuffleQuestions,
+    showRules,
+    rulesText,
     questions: qRows.map((q, idx) => ({
       id: Number(q.id),
       order_index: Number(q.order_index ?? idx),
@@ -230,10 +303,33 @@ export async function loadQuizSnapshotData(quizId: number): Promise<{
 
 export async function loadSessionByRoomCode(roomCode: string): Promise<LoadedSession | null> {
   const normalized = roomCode.trim().toUpperCase();
+  const cached = snapshotMetaCache.get(normalized);
+
+  if (cached) {
+    // Fast path: only read small mutable columns (no LONGTEXT snapshot JSON over TLS!)
+    const [mutRows] = await dbQuery<RowDataPacket[]>(
+      `SELECT room_name, status, started_at FROM sessions WHERE id = ? LIMIT 1`,
+      [cached.id]
+    );
+    if (mutRows.length === 0) {
+      snapshotMetaCache.delete(normalized);
+      return null;
+    }
+    const m = mutRows[0];
+    return {
+      ...cached,
+      room_name: m.room_name ? String(m.room_name) : null,
+      status: String(m.status) as SessionStatus,
+      started_at: m.started_at ? new Date(m.started_at) : null,
+    };
+  }
+
   const [rows] = await dbQuery<RowDataPacket[]>(
     `SELECT s.id, s.quiz_id, q.teacher_id,
             COALESCE(NULLIF(s.quiz_title_snapshot, ''), q.title) AS quiz_title,
             s.total_time_minutes,
+            s.shuffle_questions_snapshot,
+            s.rules_snapshot,
             s.room_code, s.room_name, s.status, s.started_at, s.questions_snapshot_json, s.created_at
      FROM sessions s
      INNER JOIN quizzes q ON q.id = s.quiz_id
@@ -260,18 +356,28 @@ export async function loadSessionByRoomCode(roomCode: string): Promise<LoadedSes
     }
   }
 
-  return {
+  const immutable = {
     id: Number(r.id),
     quiz_id: Number(r.quiz_id),
     teacher_id: Number(r.teacher_id),
     quiz_title: String(r.quiz_title),
     total_time_minutes: totalTimeMinutes,
+    shuffle_questions: Boolean(r.shuffle_questions_snapshot),
+    rules_text: r.rules_snapshot ? String(r.rules_snapshot) : null,
     room_code: String(r.room_code),
+    created_at: new Date(r.created_at),
+    questions,
+  };
+
+  if (questions.length > 0) {
+    snapshotMetaCache.set(normalized, immutable);
+  }
+
+  return {
+    ...immutable,
     room_name: r.room_name ? String(r.room_name) : null,
     status: String(r.status) as SessionStatus,
     started_at: r.started_at ? new Date(r.started_at) : null,
-    created_at: new Date(r.created_at),
-    questions,
   };
 }
 
@@ -356,24 +462,25 @@ export async function finalizeSessionAndGradePending(
       const effectiveStartMs = Math.max(startedAtRaw.getTime(), createdAtMs);
       const completionTimeMs = Math.max(1, effectiveEndMs - effectiveStartMs);
 
-      for (const item of gradedResponses) {
+      if (gradedResponses.length > 0) {
+        const bulkValues = gradedResponses.map((item) => [
+          session.id,
+          participantId,
+          item.questionId,
+          item.selectedOption,
+          item.isCorrect ? 1 : 0,
+          item.pointsAwarded,
+          endedAt,
+        ]);
         await conn.query<ResultSetHeader>(
           `INSERT INTO responses (session_id, participant_id, question_id, selected_option, is_correct, points_awarded, answered_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+           VALUES ?
            ON DUPLICATE KEY UPDATE
              selected_option = VALUES(selected_option),
              is_correct = VALUES(is_correct),
              points_awarded = VALUES(points_awarded),
              answered_at = VALUES(answered_at)`,
-          [
-            session.id,
-            participantId,
-            item.questionId,
-            item.selectedOption,
-            item.isCorrect ? 1 : 0,
-            item.pointsAwarded,
-            endedAt,
-          ]
+          [bulkValues]
         );
       }
 
@@ -524,6 +631,8 @@ export async function buildRoomStates(roomCode: string): Promise<{
     quizTitle: session.quiz_title,
     status: session.status,
     totalTimeMinutes: session.total_time_minutes,
+    shuffleQuestions: session.shuffle_questions,
+    rulesText: session.rules_text,
     startedAtMs,
     endsAtMs,
     serverNowMs: Date.now(),
@@ -624,11 +733,21 @@ export async function buildPersonalStudentState(
       totalSubmitted: submittedRows.length,
       totalParticipants: pRows.length,
       myAnswers,
+      questionOrder: computeParticipantQuestionOrder(
+        session.id,
+        participantId,
+        session.questions,
+        session.shuffle_questions
+      ),
     },
     answerKey,
   };
 }
 
+/**
+ * Broadcasts room:state & host:state using only 2 SQL queries total (NO N+1 per-participant loop!).
+ * For session-level transitions (finished / started), emits a lightweight event so clients stay synced.
+ */
 export async function broadcastRoomState(roomCode: string): Promise<void> {
   if (!ioInstance) return;
   const states = await buildRoomStates(roomCode);
@@ -637,20 +756,37 @@ export async function broadcastRoomState(roomCode: string): Promise<void> {
   const normalized = states.publicState.roomCode;
   ioInstance.to(`room:${normalized}`).emit('room:state', states.publicState);
   ioInstance.to(`host:${normalized}`).emit('host:state', states.hostState);
+}
 
-  const [pRows] = await dbQuery<RowDataPacket[]>(
-    `SELECT session_token, id FROM participants WHERE session_id = ?`,
-    [states.publicState.sessionId]
-  );
+/**
+ * Coalesces rapid bursts of broadcast triggers (e.g. 50 students submitting in the same second)
+ * so the TiDB pool stays cool and submit ACKs never block on broadcasts.
+ */
+export function scheduleBroadcastRoomState(roomCode: string, delayMs = 80): void {
+  if (!ioInstance) return;
+  const normalized = roomCode.trim().toUpperCase();
+  if (broadcastTimers.has(normalized)) return;
 
-  await Promise.all(
-    pRows.map(async (p) => {
-      const built = await buildPersonalStudentState(normalized, String(p.session_token));
-      if (built) {
-        ioInstance!.to(`participant:${Number(p.id)}`).emit('student:personal', built);
+  const timer = setTimeout(async () => {
+    broadcastTimers.delete(normalized);
+    if (broadcastInFlight.has(normalized)) {
+      broadcastPending.add(normalized);
+      return;
+    }
+    broadcastInFlight.add(normalized);
+    try {
+      await broadcastRoomState(normalized);
+    } catch (err) {
+      console.error(`Broadcast failed for room ${normalized}:`, err);
+    } finally {
+      broadcastInFlight.delete(normalized);
+      if (broadcastPending.delete(normalized)) {
+        scheduleBroadcastRoomState(normalized, 80);
       }
-    })
-  );
+    }
+  }, delayMs);
+
+  broadcastTimers.set(normalized, timer);
 }
 
 export async function startQuizSession(
@@ -752,13 +888,15 @@ export async function createSessionForQuiz(params: {
     roomCode = generateRoomCode();
     try {
       const [result] = await dbQuery<ResultSetHeader>(
-        `INSERT INTO sessions (quiz_id, room_code, room_name, status, total_time_minutes, quiz_title_snapshot, questions_snapshot_json)
-         VALUES (?, ?, ?, 'waiting', ?, ?, ?)`,
+        `INSERT INTO sessions (quiz_id, room_code, room_name, status, total_time_minutes, shuffle_questions_snapshot, rules_snapshot, quiz_title_snapshot, questions_snapshot_json)
+         VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?)`,
         [
           quizId,
           roomCode,
           cleanRoomName,
           snapshot.totalTimeMinutes,
+          snapshot.shuffleQuestions ? 1 : 0,
+          snapshot.showRules ? snapshot.rulesText : null,
           snapshot.title,
           snapshotJson,
         ]
@@ -821,6 +959,7 @@ export async function deleteSessionRoom(
   }
 
   clearSessionTimer(session.id);
+  snapshotMetaCache.delete(session.room_code);
 
   // Notify any connected students and host tabs before deleting from TiDB
   if (ioInstance) {
@@ -925,7 +1064,7 @@ export async function submitStudentQuiz(params: {
       session.started_at.getTime() + session.total_time_minutes * 60_000 + SUBMISSION_GRACE_MS;
     if (submittedAt.getTime() > deadlineMs) {
       await finalizeSessionAndGradePending(session, submittedAt);
-      await broadcastRoomState(session.room_code);
+      scheduleBroadcastRoomState(session.room_code, 50);
       const afterFinalize = await buildPersonalStudentState(session.room_code, sessionToken);
       const states = await buildRoomStates(session.room_code);
       if (afterFinalize && isSubmittedStatus(afterFinalize.personalState.status)) {
@@ -946,34 +1085,46 @@ export async function submitStudentQuiz(params: {
   );
   const totalScore = correctCount;
 
-  await withTransaction(async (conn) => {
-    const [pRows] = await conn.query<RowDataPacket[]>(
-      `SELECT id, status, created_at FROM participants WHERE session_id = ? AND session_token = ? LIMIT 1 FOR UPDATE`,
-      [session.id, sessionToken]
-    );
-    if (pRows.length === 0) {
-      throw new Error('Invalid student session token');
-    }
-    const pRow = pRows[0];
-    if (isSubmittedStatus(String(pRow.status))) {
-      return;
-    }
+  // Lookup participant cleanly WITHOUT FOR UPDATE so concurrent classroom submits never serialize or deadlock
+  const [pRows] = await dbQuery<RowDataPacket[]>(
+    `SELECT id, student_name, roll_number, status, created_at FROM participants WHERE session_id = ? AND session_token = ? LIMIT 1`,
+    [session.id, sessionToken]
+  );
+  if (pRows.length === 0) {
+    throw new Error('Invalid student session token');
+  }
 
-    const participantId = Number(pRow.id);
+  const pRow = pRows[0];
+  const participantId = Number(pRow.id);
+
+  if (!isSubmittedStatus(String(pRow.status))) {
     const createdAtMs = new Date(pRow.created_at).getTime();
-    const effectiveStartMs = Math.max(session.started_at!.getTime(), createdAtMs);
+    const effectiveStartMs = Math.max(session.started_at.getTime(), createdAtMs);
     const completionTimeMs = Math.max(1, submittedAt.getTime() - effectiveStartMs);
 
-    for (const item of gradedResponses) {
-      await conn.query<ResultSetHeader>(
-        `INSERT INTO responses (session_id, participant_id, question_id, selected_option, is_correct, points_awarded, answered_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           selected_option = VALUES(selected_option),
-           is_correct = VALUES(is_correct),
-           points_awarded = VALUES(points_awarded),
-           answered_at = VALUES(answered_at)`,
+    await withTransaction(async (conn) => {
+      // Atomic conditional update guarantees exactly-once transition with zero range-lock contention
+      const [upd] = await conn.query<ResultSetHeader>(
+        `UPDATE participants
+         SET status = 'submitted',
+             draft_answers_json = ?,
+             total_score = ?,
+             correct_count = ?,
+             completion_time_ms = ?,
+             submitted_at = ?
+         WHERE id = ? AND status = 'in_progress'`,
         [
+          JSON.stringify(answers || {}),
+          totalScore,
+          correctCount,
+          completionTimeMs,
+          submittedAt,
+          participantId,
+        ]
+      );
+
+      if (upd.affectedRows === 1 && gradedResponses.length > 0) {
+        const bulkValues = gradedResponses.map((item) => [
           session.id,
           participantId,
           item.questionId,
@@ -981,39 +1132,109 @@ export async function submitStudentQuiz(params: {
           item.isCorrect ? 1 : 0,
           item.pointsAwarded,
           submittedAt,
-        ]
-      );
-    }
+        ]);
+        await conn.query<ResultSetHeader>(
+          `INSERT INTO responses (session_id, participant_id, question_id, selected_option, is_correct, points_awarded, answered_at)
+           VALUES ?
+           ON DUPLICATE KEY UPDATE
+             selected_option = VALUES(selected_option),
+             is_correct = VALUES(is_correct),
+             points_awarded = VALUES(points_awarded),
+             answered_at = VALUES(answered_at)`,
+          [bulkValues]
+        );
+      }
+    });
+  }
 
-    await conn.query(
-      `UPDATE participants
-       SET status = 'submitted',
-           draft_answers_json = ?,
-           total_score = ?,
-           correct_count = ?,
-           completion_time_ms = ?,
-           submitted_at = ?
-       WHERE id = ?`,
-      [
-        JSON.stringify(answers || {}),
-        totalScore,
-        correctCount,
-        completionTimeMs,
-        submittedAt,
-        participantId,
-      ]
-    );
-  });
+  // Compute both the submitting student's exact personal state and roomState from ONE single participants query
+  const { rankings, hostParticipants } = await fetchSessionParticipants(
+    session.id,
+    session.questions.length
+  );
+  const totalParticipants = hostParticipants.length;
+  const submittedCount = rankings.length;
+  const inProgressCount = Math.max(0, totalParticipants - submittedCount);
+  const myEntry = rankings.find((r) => r.participant_id === participantId);
 
-  await broadcastRoomState(session.room_code);
-  const [finalPersonal, finalStates] = await Promise.all([
-    buildPersonalStudentState(session.room_code, sessionToken),
-    buildRoomStates(session.room_code),
-  ]);
+  const startedAtMs = session.started_at ? session.started_at.getTime() : null;
+  const endsAtMs =
+    startedAtMs && session.total_time_minutes
+      ? startedAtMs + session.total_time_minutes * 60_000
+      : null;
+
+  const publicQuestions: PublicQuestion[] = session.questions.map((q) => ({
+    id: q.id,
+    order_index: q.order_index,
+    question_text: q.question_text,
+    options: q.options,
+  }));
+
+  const answerKey = session.questions.map((q) => ({
+    id: q.id,
+    correct_option_index: q.correct_option_index,
+    explanation: q.explanation ?? null,
+  }));
+
+  const myAnswersMap: Record<number, number> = {};
+  for (const item of gradedResponses) {
+    myAnswersMap[item.questionId] = item.selectedOption;
+  }
+
+  const finalPersonalState: StudentPersonalState = {
+    participantId,
+    studentName: myEntry ? myEntry.student_name : String(pRow.student_name || ''),
+    rollNumber: myEntry ? myEntry.roll_number : String(pRow.roll_number || ''),
+    status: myEntry ? myEntry.status : 'submitted',
+    totalScore: myEntry ? myEntry.total_score : totalScore,
+    correctCount: myEntry ? myEntry.correct_count : correctCount,
+    totalQuestions: session.questions.length,
+    completionTimeMs: myEntry ? myEntry.completion_time_ms : null,
+    submittedAt: myEntry ? myEntry.submitted_at : submittedAt.toISOString(),
+    rank: myEntry ? myEntry.rank : null,
+    totalSubmitted: submittedCount,
+    totalParticipants,
+    myAnswers: myAnswersMap,
+    questionOrder: computeParticipantQuestionOrder(
+      session.id,
+      participantId,
+      session.questions,
+      session.shuffle_questions
+    ),
+  };
+
+  const finalPublicState: RoomPublicState = {
+    sessionId: session.id,
+    roomCode: session.room_code,
+    quizTitle: session.quiz_title,
+    status: session.status,
+    totalTimeMinutes: session.total_time_minutes,
+    shuffleQuestions: session.shuffle_questions,
+    rulesText: session.rules_text,
+    startedAtMs,
+    endsAtMs,
+    serverNowMs: Date.now(),
+    totalQuestions: session.questions.length,
+    participantCount: totalParticipants,
+    inProgressCount,
+    submittedCount,
+    questions: publicQuestions,
+    answerKey: [],
+    top5: rankings.slice(0, 5),
+    rankings,
+  };
+
+  if (ioInstance) {
+    ioInstance.to(`participant:${participantId}`).emit('student:personal', {
+      personalState: finalPersonalState,
+      answerKey,
+    });
+    scheduleBroadcastRoomState(session.room_code, 80);
+  }
 
   return {
-    personalState: finalPersonal!.personalState,
-    answerKey: finalPersonal!.answerKey,
-    roomState: finalStates!.publicState,
+    personalState: finalPersonalState,
+    answerKey,
+    roomState: finalPublicState,
   };
 }

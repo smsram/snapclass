@@ -11,13 +11,17 @@ import {
   Check,
   Clock,
   FileText,
+  ListChecks,
   Plus,
+  RotateCcw,
   Save,
+  Shuffle,
   Trash2,
   X,
 } from 'lucide-react';
 import { Navbar } from '@/components/Navbar';
 import { apiFetch, ApiError } from '@/lib/api';
+import { DEFAULT_TEST_RULES } from '@/lib/rules';
 import { QuestionDraft, TeacherUser } from '@/lib/types';
 
 interface QuizBuilderProps {
@@ -25,6 +29,9 @@ interface QuizBuilderProps {
   quizId?: number;
   initialTitle?: string;
   initialTotalTimeMinutes?: number | null;
+  initialShuffleQuestions?: boolean;
+  initialShowRules?: boolean;
+  initialRulesText?: string | null;
   initialQuestions?: QuestionDraft[];
   teacher: TeacherUser;
 }
@@ -55,11 +62,21 @@ export function QuizBuilder({
   quizId,
   initialTitle = '',
   initialTotalTimeMinutes = 15,
+  initialShuffleQuestions = false,
+  initialShowRules = false,
+  initialRulesText = null,
   initialQuestions,
   teacher,
 }: QuizBuilderProps) {
   const router = useRouter();
   const [title, setTitle] = useState(initialTitle);
+  const [shuffleQuestions, setShuffleQuestions] = useState<boolean>(
+    Boolean(initialShuffleQuestions)
+  );
+  const [showRules, setShowRules] = useState<boolean>(Boolean(initialShowRules));
+  const [rulesText, setRulesText] = useState<string>(
+    initialRulesText && initialRulesText.trim() ? initialRulesText : DEFAULT_TEST_RULES
+  );
 
   const [timeMode, setTimeMode] = useState<TimeMode>(() =>
     getInitialTimeMode(initialTotalTimeMinutes)
@@ -245,6 +262,9 @@ export function QuizBuilder({
       const payload = {
         title: trimmedTitle,
         total_time_minutes: resolvedTimeMinutes,
+        shuffle_questions: shuffleQuestions,
+        show_rules: showRules,
+        rules_text: showRules ? rulesText.trim() || DEFAULT_TEST_RULES : rulesText.trim() || null,
         questions: questions.map((q) => ({
           ...(q.id ? { id: q.id } : {}),
           question_text: q.question_text.trim(),
@@ -433,6 +453,118 @@ export function QuizBuilder({
                         className="h-9 w-20 rounded-control border border-brand bg-surface px-2.5 text-center font-mono text-sm font-semibold text-ink focus:outline-none focus:ring-2 focus:ring-brand/20"
                       />
                       <span className="text-xs font-medium text-ink-secondary">minutes</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Test Options: Jumble Question Order & Lobby Rules */}
+              <div className="space-y-4 border-t border-hairline pt-5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-start gap-2.5">
+                    <Shuffle className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
+                    <div>
+                      <label
+                        htmlFor="toggle-shuffle-questions"
+                        className="block cursor-pointer text-sm font-semibold text-ink"
+                      >
+                        Jumble Question Order
+                      </label>
+                      <p className="text-xs text-ink-secondary">
+                        Off by default. When enabled, each student receives questions in a unique shuffled order that stays consistent on refresh.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    id="toggle-shuffle-questions"
+                    type="button"
+                    role="switch"
+                    aria-checked={shuffleQuestions}
+                    onClick={() => setShuffleQuestions((prev) => !prev)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-brand/25 ${
+                      shuffleQuestions ? 'bg-brand' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                        shuffleQuestions ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="space-y-3 border-t border-hairline pt-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="flex items-start gap-2.5">
+                      <ListChecks className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
+                      <div>
+                        <label
+                          htmlFor="toggle-show-rules"
+                          className="block cursor-pointer text-sm font-semibold text-ink"
+                        >
+                          Show Test Rules in Lobby
+                        </label>
+                        <p className="text-xs text-ink-secondary">
+                          Displays default rules to participants waiting in the lobby before you start the quiz. You can customize them below.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      id="toggle-show-rules"
+                      type="button"
+                      role="switch"
+                      aria-checked={showRules}
+                      onClick={() => {
+                        setShowRules((prev) => {
+                          const next = !prev;
+                          if (next && !rulesText.trim()) {
+                            setRulesText(DEFAULT_TEST_RULES);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-brand/25 ${
+                        showRules ? 'bg-brand' : 'bg-slate-300'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                          showRules ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {showRules && (
+                    <div className="rounded-control border border-hairline bg-canvas p-3.5">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="quiz-rules-textarea"
+                          className="text-xs font-semibold uppercase tracking-wider text-ink-secondary"
+                        >
+                          Lobby Test Rules (one rule per line)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setRulesText(DEFAULT_TEST_RULES)}
+                          className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink-secondary transition-colors hover:border-slate-300 hover:text-ink"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Reset to Default Rules</span>
+                        </button>
+                      </div>
+                      <textarea
+                        id="quiz-rules-textarea"
+                        rows={5}
+                        maxLength={4000}
+                        value={rulesText}
+                        onChange={(e) => setRulesText(e.target.value)}
+                        placeholder={DEFAULT_TEST_RULES}
+                        className="w-full rounded-control border border-hairline bg-surface px-3 py-2 text-sm leading-relaxed text-ink placeholder:text-ink-muted focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/20"
+                      />
+                      <p className="mt-1.5 text-[11px] text-ink-muted">
+                        Participants will see these rules formatted cleanly in the waiting lobby.
+                      </p>
                     </div>
                   )}
                 </div>
